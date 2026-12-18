@@ -1,17 +1,20 @@
-import streamlit as st
-import pandas as pd
-import sqlite3
-import socket
-import ssl
+import os
 import io
-from urllib.parse import urlparse
+import socket
+import sqlite3
+import ssl
 from datetime import datetime, timezone
+from urllib.parse import urlparse
+
+import pandas as pd
+import streamlit as st
 from cryptography import x509
 from cryptography.hazmat.primitives import hashes
 
+
 # =========================================================
 # VCC CERTIFICATE EXPIRE
-# OpenShift API and Console Certificate Monitoring
+# Volvo Cars OpenShift Certificate Monitoring
 # =========================================================
 
 st.set_page_config(
@@ -21,19 +24,33 @@ st.set_page_config(
     initial_sidebar_state="expanded"
 )
 
-DATABASE = "vcc_certificates.db"
+DATABASE = os.environ.get(
+    "VCC_DB_PATH",
+    "vcc_certificates.db"
+)
+
 CHECK_INTERVAL_HOURS = 6
 
+
 # =========================================================
-# DATABASE
+# DATABASE CONNECTION
 # =========================================================
 
 def get_connection():
-    return sqlite3.connect(DATABASE, timeout=30)
+    conn = sqlite3.connect(
+        DATABASE,
+        timeout=30
+    )
+
+    conn.execute("PRAGMA foreign_keys=ON")
+
+    return conn
 
 
 def initialize_database():
+
     with get_connection() as conn:
+
         conn.execute("""
             CREATE TABLE IF NOT EXISTS clusters (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -53,7 +70,8 @@ def initialize_database():
                 tls_valid TEXT,
                 error TEXT,
                 checked_at TEXT,
-                FOREIGN KEY(cluster_id) REFERENCES clusters(id)
+                FOREIGN KEY(cluster_id)
+                    REFERENCES clusters(id)
             )
         """)
 
@@ -62,92 +80,103 @@ initialize_database()
 
 
 # =========================================================
-# STYLING
+# DASHBOARD STYLING
 # =========================================================
-
 
 st.markdown("""
 <style>
-    /* Main page spacing */
-    .block-container {
-        padding-top: 1.5rem;
-    }
 
-    /* Headings */
-    h1, h2, h3 {
-        color: #183153;
-    }
+.block-container {
+    padding-top: 1.5rem;
+}
 
-    /* Metric cards */
-    div[data-testid="stMetric"] {
-        background: #1e293b;
-        border: 1px solid #334155;
-        padding: 20px;
-        border-radius: 12px;
-    }
+div[data-testid="stMetric"] {
+    background: #1e293b;
+    border: 1px solid #334155;
+    padding: 18px;
+    border-radius: 12px;
+}
 
-    div[data-testid="stMetricLabel"] {
-        color: #cbd5e1;
-        font-weight: 600;
-    }
+div[data-testid="stMetricLabel"] {
+    color: #cbd5e1 !important;
+    font-weight: 600;
+}
 
-    div[data-testid="stMetricValue"] {
-        color: #ffffff;
-        font-size: 32px;
-        font-weight: 700;
-    }
+div[data-testid="stMetricValue"] {
+    color: #ffffff !important;
+    font-size: 30px;
+    font-weight: 700;
+}
 
-    /* Sidebar */
-    section[data-testid="stSidebar"] {
-        background: #132b45;
-    }
+section[data-testid="stSidebar"] {
+    background: #132b45;
+}
 
-    section[data-testid="stSidebar"] * {
-        color: white;
-    }
+section[data-testid="stSidebar"] * {
+    color: #f1f5f9;
+}
 
-    /* Buttons */
-    .stButton button {
-        border-radius: 8px;
-    }
+.stButton button {
+    border-radius: 8px;
+}
+
 </style>
 """, unsafe_allow_html=True)
 
+
 # =========================================================
-# DATABASE FUNCTIONS
+# CLUSTER MANAGEMENT
 # =========================================================
 
-def save_cluster(name, cert_type, url):
-    name = str(name).strip()
+def validate_url(url):
+
     url = str(url).strip()
-
-    if not name or not url:
-        raise ValueError("Cluster name and URL are required.")
 
     parsed = urlparse(url)
 
-    if parsed.scheme.lower() != "https" or not parsed.hostname:
-        raise ValueError("A valid HTTPS URL is required.")
+    if parsed.scheme.lower() != "https":
+        raise ValueError("Only HTTPS URLs are supported.")
+
+    if not parsed.hostname:
+        raise ValueError("Invalid hostname.")
 
     if parsed.username or parsed.password:
-        raise ValueError("URLs containing credentials are not allowed.")
+        raise ValueError(
+            "URLs containing credentials are not allowed."
+        )
 
     try:
         port = parsed.port
+
     except ValueError:
-        raise ValueError("Invalid URL port.")
+        raise ValueError("Invalid port.")
 
     if port is not None and not (1 <= port <= 65535):
         raise ValueError("Invalid port.")
 
+    return url
+
+
+def save_cluster(name, cert_type, url):
+
+    name = str(name).strip()
+
+    if not name:
+        raise ValueError("Cluster name is required.")
+
+    url = validate_url(url)
+
     with get_connection() as conn:
+
         existing = conn.execute("""
             SELECT id, endpoint_url
             FROM clusters
-            WHERE cluster_name = ? AND certificate_type = ?
+            WHERE cluster_name = ?
+              AND certificate_type = ?
         """, (name, cert_type)).fetchone()
 
         if existing:
+
             conn.execute("""
                 UPDATE clusters
                 SET endpoint_url = ?
@@ -155,32 +184,43 @@ def save_cluster(name, cert_type, url):
             """, (url, existing[0]))
 
             if existing[1] != url:
+
                 conn.execute("""
                     DELETE FROM certificate_results
                     WHERE cluster_id = ?
                 """, (existing[0],))
+
         else:
+
             conn.execute("""
-                INSERT INTO clusters
-                (cluster_name, certificate_type, endpoint_url)
+                INSERT INTO clusters (
+                    cluster_name,
+                    certificate_type,
+                    endpoint_url
+                )
                 VALUES (?, ?, ?)
             """, (name, cert_type, url))
 
 
 def delete_cluster(cluster_id):
+
     with get_connection() as conn:
-        conn.execute(
-            "DELETE FROM certificate_results WHERE cluster_id = ?",
-            (cluster_id,)
-        )
-        conn.execute(
-            "DELETE FROM clusters WHERE id = ?",
-            (cluster_id,)
-        )
+
+        conn.execute("""
+            DELETE FROM certificate_results
+            WHERE cluster_id = ?
+        """, (cluster_id,))
+
+        conn.execute("""
+            DELETE FROM clusters
+            WHERE id = ?
+        """, (cluster_id,))
 
 
 def load_clusters():
+
     with get_connection() as conn:
+
         return pd.read_sql_query("""
             SELECT
                 id,
@@ -193,7 +233,9 @@ def load_clusters():
 
 
 def load_results():
+
     with get_connection() as conn:
+
         return pd.read_sql_query("""
             SELECT
                 c.id,
@@ -214,34 +256,23 @@ def load_results():
 
 
 # =========================================================
-# CERTIFICATE COLLECTION
+# SSL/TLS CERTIFICATE COLLECTION
 # =========================================================
 
 def get_certificate_details(url):
-    """
-    Retrieve the certificate presented by an HTTPS endpoint.
 
-    The unverified TLS connection is used only to inspect
-    certificate metadata, including expired certificates.
-
-    A separate verified connection checks TLS trust and
-    hostname validity.
-    """
-
-    parsed = urlparse(url)
-
-    if parsed.scheme.lower() != "https":
-        raise ValueError("Only HTTPS URLs are supported.")
+    parsed = urlparse(validate_url(url))
 
     hostname = parsed.hostname
-
-    if not hostname:
-        raise ValueError("Missing hostname.")
-
     port = parsed.port or 443
 
-    # Retrieve the presented certificate even if expired.
-    inspection_context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    # Retrieve certificate metadata, including expired
+    # or internally signed certificates.
+
+    inspection_context = ssl.SSLContext(
+        ssl.PROTOCOL_TLS_CLIENT
+    )
+
     inspection_context.check_hostname = False
     inspection_context.verify_mode = ssl.CERT_NONE
 
@@ -255,12 +286,16 @@ def get_certificate_details(url):
             server_hostname=hostname
         ) as tls_socket:
 
+            tls_socket.settimeout(8)
+
             der_certificate = tls_socket.getpeercert(
                 binary_form=True
             )
 
     if not der_certificate:
-        raise ValueError("No certificate was presented.")
+        raise ValueError(
+            "Server did not present a certificate."
+        )
 
     certificate = x509.load_der_x509_certificate(
         der_certificate
@@ -274,10 +309,12 @@ def get_certificate_details(url):
         hashes.SHA256()
     ).hex()
 
-    # Perform an independent certificate validation check.
+    # Perform independent TLS verification.
+
     validation_context = ssl.create_default_context()
 
     try:
+
         with socket.create_connection(
             (hostname, port),
             timeout=8
@@ -286,16 +323,24 @@ def get_certificate_details(url):
             with validation_context.wrap_socket(
                 raw_socket,
                 server_hostname=hostname
-            ):
-                pass
+            ) as tls_socket:
+
+                tls_socket.settimeout(8)
 
         tls_valid = "Valid"
 
     except ssl.SSLCertVerificationError as exc:
-        tls_valid = f"Invalid: {exc.verify_message}"
+
+        tls_valid = (
+            f"Invalid: {exc.verify_message}"
+        )
 
     except Exception as exc:
-        tls_valid = f"Validation failed: {exc}"
+
+        tls_valid = (
+            f"Validation failed: "
+            f"{type(exc).__name__}: {exc}"
+        )
 
     return {
         "expiry_date": expiry.isoformat(),
@@ -306,7 +351,12 @@ def get_certificate_details(url):
     }
 
 
+# =========================================================
+# CHECK CERTIFICATE
+# =========================================================
+
 def check_certificate(cluster):
+
     cluster_id = int(cluster["id"])
     url = cluster["endpoint_url"]
 
@@ -315,18 +365,43 @@ def check_certificate(cluster):
     ).isoformat()
 
     try:
+
         result = get_certificate_details(url)
 
-    except Exception as exc:
+    except socket.timeout:
+
         result = {
             "expiry_date": None,
             "issuer": None,
             "fingerprint": None,
             "tls_valid": "Unknown",
-            "error": str(exc)
+            "error": "Connection Timeout"
+        }
+
+    except socket.gaierror as exc:
+
+        result = {
+            "expiry_date": None,
+            "issuer": None,
+            "fingerprint": None,
+            "tls_valid": "Unknown",
+            "error": f"DNS Failure: {exc}"
+        }
+
+    except Exception as exc:
+
+        result = {
+            "expiry_date": None,
+            "issuer": None,
+            "fingerprint": None,
+            "tls_valid": "Unknown",
+            "error": (
+                f"{type(exc).__name__}: {exc}"
+            )
         }
 
     with get_connection() as conn:
+
         conn.execute("""
             INSERT OR REPLACE INTO certificate_results (
                 cluster_id,
@@ -351,82 +426,97 @@ def check_certificate(cluster):
     return result
 
 
+# =========================================================
+# REFRESH CERTIFICATES
+# =========================================================
+
 def refresh_certificates(force=False):
+
     clusters = load_clusters()
-    existing = load_results()
 
     if clusters.empty:
         return 0
 
+    existing = load_results().set_index("id")
+
     current_time = datetime.now(timezone.utc)
-    checked = 0
 
-    progress = None
-    status_box = None
+    due_clusters = []
 
-    if force:
-        progress = st.progress(0)
-        status_box = st.empty()
+    for _, cluster in clusters.iterrows():
 
-    for index, cluster in clusters.iterrows():
+        last_check = existing.loc[
+            cluster["id"],
+            "checked_at"
+        ]
 
-        should_check = force
+        if force or pd.isna(last_check):
 
-        if not force:
-            previous = existing[
-                existing["id"] == cluster["id"]
-            ]
+            due_clusters.append(cluster)
 
-            if previous.empty:
-                should_check = True
+        else:
 
-            else:
-                last_check = previous.iloc[0]["checked_at"]
+            try:
 
-                if pd.isna(last_check):
-                    should_check = True
-
-                else:
-                    last_time = datetime.fromisoformat(
-                        last_check
-                    )
-
-                    elapsed = (
-                        current_time - last_time
-                    ).total_seconds()
-
-                    if elapsed >= CHECK_INTERVAL_HOURS * 3600:
-                        should_check = True
-
-        if should_check:
-            if status_box is not None:
-                status_box.info(
-                    f"Checking {cluster['cluster_name']} "
-                    f"({cluster['certificate_type']})..."
+                last_time = datetime.fromisoformat(
+                    str(last_check)
                 )
 
-            check_certificate(cluster)
-            checked += 1
+                elapsed = (
+                    current_time - last_time
+                ).total_seconds()
 
-        if progress is not None:
-            progress.progress(
-                (index + 1) / len(clusters)
-            )
+                if elapsed >= CHECK_INTERVAL_HOURS * 3600:
+                    due_clusters.append(cluster)
 
-    if status_box is not None:
-        status_box.success(
-            f"Certificate refresh completed. "
-            f"Checked {checked} endpoints."
+            except (ValueError, TypeError):
+
+                due_clusters.append(cluster)
+
+    if not due_clusters:
+        return 0
+
+    progress = None
+
+    if force:
+
+        progress = st.progress(
+            0,
+            text="Checking certificates..."
         )
 
-    return checked
+    total = len(due_clusters)
+
+    for index, cluster in enumerate(
+        due_clusters,
+        start=1
+    ):
+
+        if progress is not None:
+
+            progress.progress(
+                index / total,
+                text=(
+                    f"Checking {index}/{total}: "
+                    f"{cluster['cluster_name']} "
+                    f"({cluster['certificate_type']})"
+                )
+            )
+
+        check_certificate(cluster)
+
+    if progress is not None:
+        progress.empty()
+
+    return total
 
 
 # =========================================================
-# CERTIFICATE STATUS
+# CERTIFICATE EXPIRY STATUS
 # =========================================================
 
 def get_status(days):
+
     if pd.isna(days):
         return "Unknown"
 
@@ -453,7 +543,43 @@ def get_status(days):
     return "Healthy"
 
 
+# =========================================================
+# CONNECTION STATUS
+# =========================================================
+
+def get_connection_status(row):
+
+    if pd.isna(row["checked_at"]):
+        return "Not Checked"
+
+    if pd.notna(row["error"]):
+
+        error = str(row["error"]).lower()
+
+        if (
+            "timed out" in error
+            or "timeout" in error
+        ):
+            return "Connection Timeout"
+
+        if (
+            "dns failure" in error
+            or "gaierror" in error
+            or "getaddrinfo" in error
+        ):
+            return "DNS Failure"
+
+        return "Failed"
+
+    return "Connected"
+
+
+# =========================================================
+# PREPARE DASHBOARD DATA
+# =========================================================
+
 def prepare_dashboard_data():
+
     df = load_results()
 
     if df.empty:
@@ -465,44 +591,67 @@ def prepare_dashboard_data():
         errors="coerce"
     )
 
-    today = pd.Timestamp.now(tz="UTC").normalize()
+    today = pd.Timestamp.now(
+        tz="UTC"
+    ).normalize()
 
     df["Days Left"] = (
         expiry.dt.normalize() - today
     ).dt.days.astype("Int64")
 
-    df["Expire Year"] = expiry.dt.year.astype("Int64")
-    df["Expire Month"] = expiry.dt.month_name()
-    df["Expire Date"] = expiry.dt.day.astype("Int64")
+    df["Expire Year"] = (
+        expiry.dt.year.astype("Int64")
+    )
 
-    df["Status"] = df["Days Left"].apply(get_status)
+    df["Expire Month"] = (
+        expiry.dt.month_name()
+    )
 
-    df["Connection Status"] = df["error"].apply(
-        lambda x: "Failed" if pd.notna(x) else "Connected"
+    df["Expire Date"] = (
+        expiry.dt.day.astype("Int64")
+    )
+
+    df["Status"] = (
+        df["Days Left"].apply(get_status)
+    )
+
+    df["Connection Status"] = df.apply(
+        get_connection_status,
+        axis=1
     )
 
     return df
 
 
 # =========================================================
-# DISPLAY TABLE
+# DISPLAY CERTIFICATE TABLE
 # =========================================================
 
-def display_certificate_table(df, cert_type):
+def display_certificate_table(
+    df,
+    cert_type,
+    key_prefix=""
+):
+
     filtered = df[
         df["certificate_type"] == cert_type
     ].copy()
 
     if filtered.empty:
-        st.info(f"No {cert_type} certificates available.")
+
+        st.info(
+            f"No {cert_type} certificates configured."
+        )
+
         return
 
     search = st.text_input(
         f"Search {cert_type} clusters",
-        key=f"search_{cert_type}"
+        key=f"search_{key_prefix}_{cert_type}"
     )
 
     if search:
+
         filtered = filtered[
             filtered["cluster_name"].str.contains(
                 search,
@@ -524,10 +673,11 @@ def display_certificate_table(df, cert_type):
             "Expired",
             "Unknown"
         ],
-        key=f"filter_{cert_type}"
+        key=f"filter_{key_prefix}_{cert_type}"
     )
 
     if status_filter:
+
         filtered = filtered[
             filtered["Status"].isin(status_filter)
         ]
@@ -546,7 +696,10 @@ def display_certificate_table(df, cert_type):
         "Expire Date",
         "Days Left",
         "Status",
-        "Connection Status"
+        "Connection Status",
+        "tls_valid",
+        "error",
+        "checked_at"
     ]].copy()
 
     display.columns = [
@@ -557,7 +710,10 @@ def display_certificate_table(df, cert_type):
         "Expire Date",
         "Days Left",
         "Status",
-        "Connection Status"
+        "Connection Status",
+        "TLS Validation",
+        "Error",
+        "Last Checked UTC"
     ]
 
     st.dataframe(
@@ -565,24 +721,28 @@ def display_certificate_table(df, cert_type):
         use_container_width=True,
         hide_index=True,
         column_config={
-            "Days Left": st.column_config.NumberColumn(
-                "Days Left",
-                format="%d"
-            )
+            "Days Left":
+                st.column_config.NumberColumn(
+                    "Days Left",
+                    format="%d"
+                )
         }
     )
 
     st.caption(
-        "Days Left is calculated using the UTC calendar date. "
-        "Negative values indicate expired certificates."
+        "Days Left is calculated using UTC. "
+        "Negative values indicate expired certificates. "
+        "Unknown means expiry information could not "
+        "be retrieved."
     )
 
 
 # =========================================================
-# EXCEL EXPORT
+# EXCEL REPORT GENERATION
 # =========================================================
 
 def create_excel_report(df):
+
     output = io.BytesIO()
 
     with pd.ExcelWriter(
@@ -594,6 +754,7 @@ def create_excel_report(df):
             ("API", "API Certificates"),
             ("Console", "Console Certificates")
         ]:
+
             subset = df[
                 df["certificate_type"] == cert_type
             ].copy()
@@ -612,6 +773,7 @@ def create_excel_report(df):
                 "Expire Date",
                 "Days Left",
                 "Status",
+                "Connection Status",
                 "tls_valid",
                 "error",
                 "checked_at"
@@ -627,6 +789,7 @@ def create_excel_report(df):
                 "Expire Date",
                 "Days Left",
                 "Status",
+                "Connection Status",
                 "TLS Validation",
                 "Error",
                 "Last Checked UTC"
@@ -639,28 +802,56 @@ def create_excel_report(df):
             )
 
             worksheet = writer.sheets[sheet_name]
+
             worksheet.freeze_panes = "A2"
-            worksheet.auto_filter.ref = worksheet.dimensions
+            worksheet.auto_filter.ref = (
+                worksheet.dimensions
+            )
 
             for column_cells in worksheet.columns:
-                letter = column_cells[0].column_letter
+
+                letter = (
+                    column_cells[0].column_letter
+                )
 
                 max_length = max(
                     len(str(cell.value or ""))
                     for cell in column_cells
                 )
 
-                worksheet.column_dimensions[letter].width = min(
+                worksheet.column_dimensions[
+                    letter
+                ].width = min(
                     max(max_length + 2, 14),
                     60
                 )
 
     output.seek(0)
+
     return output.getvalue()
 
 
 # =========================================================
-# SIDEBAR
+# NORMALIZE EXCEL COLUMN NAMES
+# =========================================================
+
+def normalize_excel_columns(df):
+
+    df = df.copy()
+
+    df.columns = [
+        str(column)
+        .strip()
+        .lower()
+        .replace(" ", "")
+        for column in df.columns
+    ]
+
+    return df
+
+
+# =========================================================
+# SIDEBAR NAVIGATION
 # =========================================================
 
 st.sidebar.title("🔐 VCC")
@@ -681,31 +872,38 @@ page = st.sidebar.radio(
 )
 
 st.sidebar.divider()
-st.sidebar.caption("Volvo Cars | OpenShift Monitoring")
+
+st.sidebar.caption(
+    "Volvo Cars | OpenShift Monitoring"
+)
 
 
 # =========================================================
-# DASHBOARD
+# MAIN DASHBOARD
 # =========================================================
 
 if page == "Dashboard":
 
     st.title("🔐 VCC Certificate Expire")
+
     st.caption(
-        "Volvo Cars | OpenShift SSL/TLS Certificate Monitoring"
+        "Volvo Cars | OpenShift SSL/TLS "
+        "Certificate Monitoring"
     )
 
-    col1, col2 = st.columns([3, 1])
+    if st.button(
+        "🔄 Refresh Live Data",
+        type="primary"
+    ):
 
-    with col2:
-        if st.button(
-            "🔄 Refresh Live Data",
-            use_container_width=True
-        ):
-            refresh_certificates(force=True)
-            st.rerun()
+        checked = refresh_certificates(
+            force=True
+        )
 
-    # Refresh the dashboard every five minutes while open.
+        st.success(
+            f"Checked {checked} endpoints."
+        )
+
     @st.fragment(run_every="5m")
     def live_dashboard():
 
@@ -714,13 +912,19 @@ if page == "Dashboard":
         df = prepare_dashboard_data()
 
         if df.empty:
+
             st.warning(
                 "No clusters configured. "
-                "Go to Manage Clusters to upload Excel."
+                "Go to Manage Clusters."
             )
+
             return
 
-        total_clusters = df["cluster_name"].nunique()
+        total_clusters = (
+            df["cluster_name"].nunique()
+        )
+
+        total_endpoints = len(df)
 
         healthy = (
             df["Status"] == "Healthy"
@@ -738,17 +942,61 @@ if page == "Dashboard":
             df["Status"] == "Expired"
         ).sum()
 
-        c1, c2, c3, c4, c5 = st.columns(5)
+        failed = df[
+            "Connection Status"
+        ].isin([
+            "Connection Timeout",
+            "DNS Failure",
+            "Failed"
+        ]).sum()
 
-        c1.metric("Total Clusters", total_clusters)
-        c2.metric("Healthy Certificates", healthy)
-        c3.metric("Expiring ≤30 Days", expiring_30)
-        c4.metric("Expiring ≤15 Days", expiring_15)
-        c5.metric("Expired", expired)
+        cards = st.columns(7)
+
+        cards[0].metric(
+            "Total Clusters",
+            int(total_clusters)
+        )
+
+        cards[1].metric(
+            "Total Endpoints",
+            int(total_endpoints)
+        )
+
+        cards[2].metric(
+            "Healthy",
+            int(healthy)
+        )
+
+        cards[3].metric(
+            "Expiring ≤30 Days",
+            int(expiring_30)
+        )
+
+        cards[4].metric(
+            "Expiring ≤15 Days",
+            int(expiring_15)
+        )
+
+        cards[5].metric(
+            "Expired",
+            int(expired)
+        )
+
+        cards[6].metric(
+            "Connection Failures",
+            int(failed)
+        )
+
+        st.caption(
+            "Certificates expiring within 15 days "
+            "are also included in the 30-day count."
+        )
 
         st.divider()
 
-        st.subheader("Certificate Monitoring")
+        st.subheader(
+            "Certificate Monitoring"
+        )
 
         tab1, tab2 = st.tabs([
             "🔐 API Certificates",
@@ -756,14 +1004,26 @@ if page == "Dashboard":
         ])
 
         with tab1:
-            display_certificate_table(df, "API")
+
+            display_certificate_table(
+                df,
+                "API",
+                "dashboard"
+            )
 
         with tab2:
-            display_certificate_table(df, "Console")
+
+            display_certificate_table(
+                df,
+                "Console",
+                "dashboard"
+            )
 
         st.divider()
 
-        st.subheader("Certificate Expiry Alerts")
+        st.subheader(
+            "⚠️ Certificate Expiry Alerts"
+        )
 
         alerts = df[
             df["Status"].isin([
@@ -777,10 +1037,14 @@ if page == "Dashboard":
         ].copy()
 
         if alerts.empty:
+
             st.success(
-                "No certificates are within the 90-day alert window."
+                "No retrieved certificates "
+                "are within the 90-day alert window."
             )
+
         else:
+
             alerts = alerts.sort_values(
                 "Days Left",
                 na_position="last"
@@ -793,8 +1057,10 @@ if page == "Dashboard":
                     "Days Left",
                     "Status"
                 ]].rename(columns={
-                    "cluster_name": "Cluster Name",
-                    "certificate_type": "Certificate Type"
+                    "cluster_name":
+                        "Cluster Name",
+                    "certificate_type":
+                        "Certificate Type"
                 }),
                 use_container_width=True,
                 hide_index=True
@@ -807,49 +1073,75 @@ if page == "Dashboard":
         ).max()
 
         if pd.notna(latest):
+
             st.caption(
                 "Latest certificate check: "
-                + latest.strftime("%Y-%m-%d %H:%M UTC")
+                + latest.strftime(
+                    "%Y-%m-%d %H:%M UTC"
+                )
             )
 
         st.caption(
-            "Dashboard refreshes every 5 minutes while open. "
-            "Certificate endpoints are rechecked after 6 hours."
+            "Dashboard refreshes every 5 minutes "
+            "while open. Certificate endpoints are "
+            "rechecked after 6 hours."
         )
 
     live_dashboard()
 
 
 # =========================================================
-# API CERTIFICATES
+# API CERTIFICATE PAGE
 # =========================================================
 
 elif page == "API Certificates":
 
-    st.title("🔐 API Certificate Monitoring")
+    st.title(
+        "🔐 API Certificate Monitoring"
+    )
 
     df = prepare_dashboard_data()
 
     if df.empty:
-        st.info("No certificate data available.")
+
+        st.info(
+            "No certificate data available."
+        )
+
     else:
-        display_certificate_table(df, "API")
+
+        display_certificate_table(
+            df,
+            "API",
+            "api_page"
+        )
 
 
 # =========================================================
-# CONSOLE CERTIFICATES
+# CONSOLE CERTIFICATE PAGE
 # =========================================================
 
 elif page == "Console Certificates":
 
-    st.title("🌐 Console Certificate Monitoring")
+    st.title(
+        "🌐 Console Certificate Monitoring"
+    )
 
     df = prepare_dashboard_data()
 
     if df.empty:
-        st.info("No certificate data available.")
+
+        st.info(
+            "No certificate data available."
+        )
+
     else:
-        display_certificate_table(df, "Console")
+
+        display_certificate_table(
+            df,
+            "Console",
+            "console_page"
+        )
 
 
 # =========================================================
@@ -872,11 +1164,13 @@ elif page == "Manage Clusters":
 
     with tab1:
 
-        st.subheader("Upload Cluster Excel")
+        st.subheader(
+            "Upload Cluster Excel"
+        )
 
         st.info(
-            "Upload Excel once. Cluster URLs are saved "
-            "in the local SQLite database."
+            "Upload Excel once. Cluster URLs "
+            "are saved in the SQLite database."
         )
 
         uploaded_file = st.file_uploader(
@@ -887,13 +1181,20 @@ elif page == "Manage Clusters":
         if uploaded_file is not None:
 
             try:
-                excel = pd.ExcelFile(uploaded_file)
+
+                excel = pd.ExcelFile(
+                    uploaded_file
+                )
 
                 if len(excel.sheet_names) < 2:
+
                     st.error(
-                        "Excel must contain at least two sheets."
+                        "Excel must contain "
+                        "at least two sheets."
                     )
+
                 else:
+
                     console_df = pd.read_excel(
                         excel,
                         sheet_name=0
@@ -904,107 +1205,161 @@ elif page == "Manage Clusters":
                         sheet_name=1
                     )
 
+                    console_df = (
+                        normalize_excel_columns(
+                            console_df
+                        )
+                    )
+
+                    api_df = (
+                        normalize_excel_columns(
+                            api_df
+                        )
+                    )
+
                     required_console = {
-                        "Cluster Name",
-                        "Console URL"
+                        "clustername",
+                        "consoleurl"
                     }
 
                     required_api = {
-                        "Cluster Name",
-                        "API URL"
+                        "clustername",
+                        "apiurl"
                     }
 
-                    valid_console = required_console.issubset(
-                        console_df.columns
+                    valid_console = (
+                        required_console.issubset(
+                            console_df.columns
+                        )
                     )
 
-                    valid_api = required_api.issubset(
-                        api_df.columns
+                    valid_api = (
+                        required_api.issubset(
+                            api_df.columns
+                        )
                     )
 
                     if not valid_console or not valid_api:
+
                         st.error(
                             "Invalid Excel format. "
-                            "Sheet 1 requires Cluster Name and Console URL. "
-                            "Sheet 2 requires Cluster Name and API URL."
+                            "Sheet 1 requires Cluster Name "
+                            "and Console URL. "
+                            "Sheet 2 requires Cluster Name "
+                            "and API URL."
                         )
 
                     else:
-                        st.success("Excel format validated.")
+
+                        st.success(
+                            "Excel format validated."
+                        )
 
                         st.write("Console URLs")
+
                         st.dataframe(
                             console_df,
                             use_container_width=True
                         )
 
                         st.write("API URLs")
+
                         st.dataframe(
                             api_df,
                             use_container_width=True
                         )
 
-                        if st.button("Save Cluster Details"):
+                        if st.button(
+                            "Save Cluster Details"
+                        ):
 
                             saved = 0
                             errors = []
 
-                            for cert_type, frame, url_column in [
+                            sources = [
                                 (
                                     "Console",
                                     console_df,
-                                    "Console URL"
+                                    "consoleurl"
                                 ),
                                 (
                                     "API",
                                     api_df,
-                                    "API URL"
+                                    "apiurl"
                                 )
-                            ]:
+                            ]
 
-                                for row_number, row in frame.iterrows():
+                            for (
+                                cert_type,
+                                frame,
+                                url_column
+                            ) in sources:
 
-                                    name = row["Cluster Name"]
-                                    url = row[url_column]
+                                for row_number, row in (
+                                    frame.iterrows()
+                                ):
 
-                                    if pd.isna(name) or pd.isna(url):
+                                    name = row[
+                                        "clustername"
+                                    ]
+
+                                    url = row[
+                                        url_column
+                                    ]
+
+                                    if (
+                                        pd.isna(name)
+                                        or pd.isna(url)
+                                    ):
                                         continue
 
                                     try:
+
                                         save_cluster(
                                             name,
                                             cert_type,
                                             url
                                         )
+
                                         saved += 1
 
                                     except Exception as exc:
+
                                         errors.append(
-                                            f"{cert_type} row "
-                                            f"{row_number + 2}: {exc}"
+                                            f"{cert_type} "
+                                            f"row {row_number + 2}: "
+                                            f"{exc}"
                                         )
 
                             st.success(
-                                f"Saved or updated {saved} endpoints."
+                                f"Saved or updated "
+                                f"{saved} endpoints."
                             )
 
                             for error in errors:
                                 st.error(error)
 
             except Exception as exc:
-                st.error(f"Excel processing failed: {exc}")
+
+                st.error(
+                    f"Excel processing failed: {exc}"
+                )
 
     # -----------------------------------------------------
-    # ADD / UPDATE
+    # ADD / UPDATE CLUSTER
     # -----------------------------------------------------
 
     with tab2:
 
-        st.subheader("Add or Update Cluster")
+        st.subheader(
+            "Add or Update Cluster"
+        )
 
         with st.form("cluster_form"):
 
-            name = st.text_input("Cluster Name")
+            name = st.text_input(
+                "Cluster Name"
+            )
 
             cert_type = st.selectbox(
                 "Certificate Type",
@@ -1013,40 +1368,55 @@ elif page == "Manage Clusters":
 
             url = st.text_input(
                 "Endpoint URL",
-                placeholder="https://api.example.com:6443"
+                placeholder=(
+                    "https://api.example.com:6443"
+                )
             )
 
-            submitted = st.form_submit_button(
-                "Save Cluster"
+            submitted = (
+                st.form_submit_button(
+                    "Save Cluster"
+                )
             )
 
             if submitted:
+
                 try:
+
                     save_cluster(
                         name,
                         cert_type,
                         url
                     )
 
-                    st.success("Cluster saved successfully.")
+                    st.success(
+                        "Cluster saved successfully."
+                    )
 
                 except Exception as exc:
+
                     st.error(str(exc))
 
     # -----------------------------------------------------
-    # VIEW / DELETE
+    # VIEW / DELETE CLUSTERS
     # -----------------------------------------------------
 
     with tab3:
 
-        st.subheader("Configured Clusters")
+        st.subheader(
+            "Configured Clusters"
+        )
 
         clusters = load_clusters()
 
         if clusters.empty:
-            st.info("No clusters configured.")
+
+            st.info(
+                "No clusters configured."
+            )
 
         else:
+
             st.dataframe(
                 clusters,
                 use_container_width=True,
@@ -1057,30 +1427,42 @@ elif page == "Manage Clusters":
                 (
                     f"{row['cluster_name']} | "
                     f"{row['certificate_type']} | "
-                    f"{row['endpoint_url']}"
+                    f"{row['endpoint_url']} "
+                    f"(ID {row['id']})"
                 ): int(row["id"])
                 for _, row in clusters.iterrows()
             }
 
             selected = st.selectbox(
-                "Select cluster endpoint to delete",
+                "Select endpoint to delete",
                 list(options.keys())
             )
 
             confirm = st.checkbox(
-                "I confirm that I want to delete this endpoint."
+                "I confirm that I want "
+                "to delete this endpoint."
             )
 
-            if st.button("Delete Selected Endpoint"):
+            if st.button(
+                "Delete Selected Endpoint"
+            ):
 
                 if not confirm:
+
                     st.warning(
                         "Please confirm deletion."
                     )
 
                 else:
-                    delete_cluster(options[selected])
-                    st.success("Endpoint deleted.")
+
+                    delete_cluster(
+                        options[selected]
+                    )
+
+                    st.success(
+                        "Endpoint deleted."
+                    )
+
                     st.rerun()
 
 
@@ -1090,22 +1472,32 @@ elif page == "Manage Clusters":
 
 elif page == "Download Reports":
 
-    st.title("📥 Download Certificate Reports")
+    st.title(
+        "📥 Download Certificate Reports"
+    )
 
     df = prepare_dashboard_data()
 
     if df.empty:
-        st.warning("No certificate data available.")
+
+        st.warning(
+            "No certificate data available."
+        )
 
     else:
+
         report = create_excel_report(df)
 
         st.download_button(
-            label="Download Excel Certificate Report",
+            label=(
+                "Download Excel Certificate Report"
+            ),
             data=report,
             file_name=(
                 "VCC_Certificate_Report_"
-                + datetime.now(timezone.utc).strftime("%Y%m%d")
+                + datetime.now(
+                    timezone.utc
+                ).strftime("%Y%m%d")
                 + ".xlsx"
             ),
             mime=(
@@ -1114,7 +1506,9 @@ elif page == "Download Reports":
             )
         )
 
-        st.success("Report is ready for download.")
+        st.success(
+            "Report is ready for download."
+        )
 
 
 # =========================================================
@@ -1125,16 +1519,18 @@ elif page == "Settings":
 
     st.title("⚙️ Settings")
 
-    st.subheader("Monitoring Configuration")
+    st.subheader(
+        "Monitoring Configuration"
+    )
 
     st.write(
         f"Certificate check interval: "
         f"{CHECK_INTERVAL_HOURS} hours"
     )
 
-    st.write("Dashboard refresh interval: 5 minutes")
-
-    st.write("Certificate expiry thresholds:")
+    st.write(
+        "Dashboard refresh interval: 5 minutes"
+    )
 
     thresholds = pd.DataFrame({
         "Days Left": [
@@ -1164,8 +1560,15 @@ elif page == "Settings":
     )
 
     st.info(
-        "This local version checks certificates while "
-        "the dashboard is open. For unattended monitoring "
-        "in OpenShift, use a separate scheduled worker "
-        "or CronJob."
+        "This application checks certificates "
+        "while the dashboard is open. "
+        "For unattended monitoring in OpenShift, "
+        "use a scheduled CronJob."
+    )
+
+    st.warning(
+        "Before exposing this application through "
+        "an OpenShift Route, configure approved "
+        "authentication and restrict access "
+        "to authorized users."
     )
