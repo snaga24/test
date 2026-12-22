@@ -1,6 +1,10 @@
-FROM python:3.12-slim
+FROM python:3.11-slim
 
 WORKDIR /app
+
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    VCC_DB_PATH=/app/data/vcc_certificates.db
 
 COPY requirements.txt .
 
@@ -8,13 +12,10 @@ RUN pip install --no-cache-dir -r requirements.txt
 
 COPY app.py .
 
-RUN chgrp -R 0 /app && chmod -R g=u /app
+RUN mkdir -p /app/data && \
+    chgrp -R 0 /app && \
+    chmod -R g=u /app
 
-EXPOSE 8501
+EXPOSE 8080
 
-ENV HOME=/tmp
-
-CMD ["streamlit", "run", "app.py", \
-     "--server.address=0.0.0.0", \
-     "--server.port=8501", \
-     "--server.headless=true"]
+CMD ["python", "app.py"]
