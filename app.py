@@ -1,28 +1,36 @@
 import os
 import io
+import ssl
 import socket
 import sqlite3
-import ssl
+import threading
+import time
+import ipaddress
+import hmac
 from datetime import datetime, timezone
 from urllib.parse import urlparse
+from functools import wraps
 
 import pandas as pd
-import streamlit as st
+from flask import (
+    Flask,
+    request,
+    jsonify,
+    render_template_string,
+    send_file,
+    Response
+)
 from cryptography import x509
-from cryptography.hazmat.primitives import hashes
 
 
-# =========================================================
+# ============================================================
 # VCC CERTIFICATE EXPIRE
 # Volvo Cars OpenShift Certificate Monitoring
-# =========================================================
+# Flask + SQLite + HTML + CSS + JavaScript
+# ============================================================
 
-st.set_page_config(
-    page_title="VCC Certificate Expire",
-    page_icon="🔐",
-    layout="wide",
-    initial_sidebar_state="expanded"
-)
+
+app = Flask(__name__)
 
 DATABASE = os.environ.get(
     "VCC_DB_PATH",
@@ -30,19 +38,96 @@ DATABASE = os.environ.get(
 )
 
 CHECK_INTERVAL_HOURS = 6
+CHECK_INTERVAL_SECONDS = CHECK_INTERVAL_HOURS * 3600
+
+SOCKET_TIMEOUT = 8
+
+APP_USER = os.environ.get("VCC_USER", "")
+APP_PASSWORD = os.environ.get("VCC_PASSWORD", "")
+
+# Set to comma-separated approved DNS suffixes for deployment.
+# Example: .example.internal,.example.com
+ALLOWED_HOST_SUFFIXES = [
+    item.strip().lower()
+    for item in os.environ.get(
+        "VCC_ALLOWED_HOST_SUFFIXES", ""
+    ).split(",")
+    if item.strip()
+]
+
+refresh_lock = threading.Lock()
+refresh_state_lock = threading.Lock()
+
+refresh_state = {
+    "running": False,
+    "total": 0,
+    "completed": 0,
+    "current": "",
+    "finished": False,
+    "error": None,
+    "started_at": None,
+    "finished_at": None
+}
 
 
-# =========================================================
-# DATABASE CONNECTION
-# =========================================================
+# ============================================================
+# AUTHENTICATION
+# ============================================================
+
+
+def require_auth(function):
+
+    @wraps(function)
+    def decorated(*args, **kwargs):
+
+        if APP_USER and APP_PASSWORD:
+
+            auth = request.authorization
+
+            valid = (
+                auth is not None
+                and hmac.compare_digest(
+                    auth.username or "",
+                    APP_USER
+                )
+                and hmac.compare_digest(
+                    auth.password or "",
+                    APP_PASSWORD
+                )
+            )
+
+            if not valid:
+
+                return Response(
+                    "Authentication required",
+                    401,
+                    {
+                        "WWW-Authenticate":
+                        'Basic realm="VCC Certificate Expire"'
+                    }
+                )
+
+        return function(*args, **kwargs)
+
+    return decorated
+
+
+# ============================================================
+# DATABASE
+# ============================================================
+
 
 def get_connection():
+
     conn = sqlite3.connect(
         DATABASE,
         timeout=30
     )
 
+    conn.row_factory = sqlite3.Row
+
     conn.execute("PRAGMA foreign_keys=ON")
+    conn.execute("PRAGMA busy_timeout=30000")
 
     return conn
 
@@ -65,13 +150,11 @@ def initialize_database():
             CREATE TABLE IF NOT EXISTS certificate_results (
                 cluster_id INTEGER PRIMARY KEY,
                 expiry_date TEXT,
-                issuer TEXT,
-                fingerprint TEXT,
-                tls_valid TEXT,
                 error TEXT,
                 checked_at TEXT,
                 FOREIGN KEY(cluster_id)
                     REFERENCES clusters(id)
+                    ON DELETE CASCADE
             )
         """)
 
@@ -79,54 +162,10 @@ def initialize_database():
 initialize_database()
 
 
-# =========================================================
-# DASHBOARD STYLING
-# =========================================================
+# ============================================================
+# URL VALIDATION
+# ============================================================
 
-st.markdown("""
-<style>
-
-.block-container {
-    padding-top: 1.5rem;
-}
-
-div[data-testid="stMetric"] {
-    background: #1e293b;
-    border: 1px solid #334155;
-    padding: 18px;
-    border-radius: 12px;
-}
-
-div[data-testid="stMetricLabel"] {
-    color: #cbd5e1 !important;
-    font-weight: 600;
-}
-
-div[data-testid="stMetricValue"] {
-    color: #ffffff !important;
-    font-size: 30px;
-    font-weight: 700;
-}
-
-section[data-testid="stSidebar"] {
-    background: #132b45;
-}
-
-section[data-testid="stSidebar"] * {
-    color: #f1f5f9;
-}
-
-.stButton button {
-    border-radius: 8px;
-}
-
-</style>
-""", unsafe_allow_html=True)
-
-
-# =========================================================
-# CLUSTER MANAGEMENT
-# =========================================================
 
 def validate_url(url):
 
@@ -135,26 +174,60 @@ def validate_url(url):
     parsed = urlparse(url)
 
     if parsed.scheme.lower() != "https":
-        raise ValueError("Only HTTPS URLs are supported.")
+        raise ValueError("Only HTTPS URLs are supported")
 
-    if not parsed.hostname:
-        raise ValueError("Invalid hostname.")
+    hostname = parsed.hostname
+
+    if not hostname:
+        raise ValueError("Invalid hostname")
 
     if parsed.username or parsed.password:
-        raise ValueError(
-            "URLs containing credentials are not allowed."
-        )
+        raise ValueError("Credentials in URLs are not allowed")
+
+    if parsed.fragment:
+        raise ValueError("URL fragments are not allowed")
 
     try:
-        port = parsed.port
-
+        port = parsed.port or 443
     except ValueError:
-        raise ValueError("Invalid port.")
+        raise ValueError("Invalid port")
 
-    if port is not None and not (1 <= port <= 65535):
-        raise ValueError("Invalid port.")
+    if not 1 <= port <= 65535:
+        raise ValueError("Invalid port")
+
+    hostname = hostname.lower().rstrip(".")
+
+    if hostname == "localhost":
+        raise ValueError("Localhost is not allowed")
+
+    try:
+        ipaddress.ip_address(hostname)
+    except ValueError:
+        pass
+    else:
+        raise ValueError("Use a DNS hostname, not an IP address")
+
+    if ALLOWED_HOST_SUFFIXES:
+
+        approved = any(
+            hostname == suffix.lstrip(".")
+            or hostname.endswith(
+                "." + suffix.lstrip(".")
+            )
+            for suffix in ALLOWED_HOST_SUFFIXES
+        )
+
+        if not approved:
+            raise ValueError(
+                "Hostname is not in the approved domain list"
+            )
 
     return url
+
+
+# ============================================================
+# CLUSTER MANAGEMENT
+# ============================================================
 
 
 def save_cluster(name, cert_type, url):
@@ -162,7 +235,10 @@ def save_cluster(name, cert_type, url):
     name = str(name).strip()
 
     if not name:
-        raise ValueError("Cluster name is required.")
+        raise ValueError("Cluster name is required")
+
+    if cert_type not in ("API", "Console"):
+        raise ValueError("Invalid certificate type")
 
     url = validate_url(url)
 
@@ -181,14 +257,17 @@ def save_cluster(name, cert_type, url):
                 UPDATE clusters
                 SET endpoint_url = ?
                 WHERE id = ?
-            """, (url, existing[0]))
+            """, (
+                url,
+                existing["id"]
+            ))
 
-            if existing[1] != url:
+            if existing["endpoint_url"] != url:
 
                 conn.execute("""
                     DELETE FROM certificate_results
                     WHERE cluster_id = ?
-                """, (existing[0],))
+                """, (existing["id"],))
 
         else:
 
@@ -199,29 +278,18 @@ def save_cluster(name, cert_type, url):
                     endpoint_url
                 )
                 VALUES (?, ?, ?)
-            """, (name, cert_type, url))
-
-
-def delete_cluster(cluster_id):
-
-    with get_connection() as conn:
-
-        conn.execute("""
-            DELETE FROM certificate_results
-            WHERE cluster_id = ?
-        """, (cluster_id,))
-
-        conn.execute("""
-            DELETE FROM clusters
-            WHERE id = ?
-        """, (cluster_id,))
+            """, (
+                name,
+                cert_type,
+                url
+            ))
 
 
 def load_clusters():
 
     with get_connection() as conn:
 
-        return pd.read_sql_query("""
+        rows = conn.execute("""
             SELECT
                 id,
                 cluster_name,
@@ -229,176 +297,92 @@ def load_clusters():
                 endpoint_url
             FROM clusters
             ORDER BY cluster_name, certificate_type
-        """, conn)
+        """).fetchall()
+
+    return [dict(row) for row in rows]
 
 
-def load_results():
+def delete_cluster(cluster_id):
 
     with get_connection() as conn:
 
-        return pd.read_sql_query("""
-            SELECT
-                c.id,
-                c.cluster_name,
-                c.certificate_type,
-                c.endpoint_url,
-                r.expiry_date,
-                r.issuer,
-                r.fingerprint,
-                r.tls_valid,
-                r.error,
-                r.checked_at
-            FROM clusters c
-            LEFT JOIN certificate_results r
-                ON c.id = r.cluster_id
-            ORDER BY c.cluster_name, c.certificate_type
-        """, conn)
+        cursor = conn.execute("""
+            DELETE FROM clusters
+            WHERE id = ?
+        """, (cluster_id,))
+
+        return cursor.rowcount > 0
 
 
-# =========================================================
+# ============================================================
 # SSL/TLS CERTIFICATE COLLECTION
-# =========================================================
+# ============================================================
 
-def get_certificate_details(url):
+
+def get_certificate_expiry(url):
 
     parsed = urlparse(validate_url(url))
 
     hostname = parsed.hostname
     port = parsed.port or 443
 
-    # Retrieve certificate metadata, including expired
-    # or internally signed certificates.
-
-    inspection_context = ssl.SSLContext(
+    context = ssl.SSLContext(
         ssl.PROTOCOL_TLS_CLIENT
     )
 
-    inspection_context.check_hostname = False
-    inspection_context.verify_mode = ssl.CERT_NONE
+    # Read certificate metadata even when the certificate
+    # is expired or signed by an internal CA.
+    context.check_hostname = False
+    context.verify_mode = ssl.CERT_NONE
 
     with socket.create_connection(
         (hostname, port),
-        timeout=8
+        timeout=SOCKET_TIMEOUT
     ) as raw_socket:
 
-        with inspection_context.wrap_socket(
+        with context.wrap_socket(
             raw_socket,
             server_hostname=hostname
         ) as tls_socket:
 
-            tls_socket.settimeout(8)
+            tls_socket.settimeout(SOCKET_TIMEOUT)
 
-            der_certificate = tls_socket.getpeercert(
+            certificate_der = tls_socket.getpeercert(
                 binary_form=True
             )
 
-    if not der_certificate:
-        raise ValueError(
-            "Server did not present a certificate."
-        )
+    if not certificate_der:
+        raise ValueError("Server did not present a certificate")
 
     certificate = x509.load_der_x509_certificate(
-        der_certificate
+        certificate_der
     )
 
     expiry = certificate.not_valid_after_utc
 
-    issuer = certificate.issuer.rfc4514_string()
+    return expiry.isoformat()
 
-    fingerprint = certificate.fingerprint(
-        hashes.SHA256()
-    ).hex()
-
-    # Perform independent TLS verification.
-
-    validation_context = ssl.create_default_context()
-
-    try:
-
-        with socket.create_connection(
-            (hostname, port),
-            timeout=8
-        ) as raw_socket:
-
-            with validation_context.wrap_socket(
-                raw_socket,
-                server_hostname=hostname
-            ) as tls_socket:
-
-                tls_socket.settimeout(8)
-
-        tls_valid = "Valid"
-
-    except ssl.SSLCertVerificationError as exc:
-
-        tls_valid = (
-            f"Invalid: {exc.verify_message}"
-        )
-
-    except Exception as exc:
-
-        tls_valid = (
-            f"Validation failed: "
-            f"{type(exc).__name__}: {exc}"
-        )
-
-    return {
-        "expiry_date": expiry.isoformat(),
-        "issuer": issuer,
-        "fingerprint": fingerprint,
-        "tls_valid": tls_valid,
-        "error": None
-    }
-
-
-# =========================================================
-# CHECK CERTIFICATE
-# =========================================================
 
 def check_certificate(cluster):
-
-    cluster_id = int(cluster["id"])
-    url = cluster["endpoint_url"]
 
     checked_at = datetime.now(
         timezone.utc
     ).isoformat()
 
+    expiry_date = None
+    error = None
+
     try:
 
-        result = get_certificate_details(url)
-
-    except socket.timeout:
-
-        result = {
-            "expiry_date": None,
-            "issuer": None,
-            "fingerprint": None,
-            "tls_valid": "Unknown",
-            "error": "Connection Timeout"
-        }
-
-    except socket.gaierror as exc:
-
-        result = {
-            "expiry_date": None,
-            "issuer": None,
-            "fingerprint": None,
-            "tls_valid": "Unknown",
-            "error": f"DNS Failure: {exc}"
-        }
+        expiry_date = get_certificate_expiry(
+            cluster["endpoint_url"]
+        )
 
     except Exception as exc:
 
-        result = {
-            "expiry_date": None,
-            "issuer": None,
-            "fingerprint": None,
-            "tls_valid": "Unknown",
-            "error": (
-                f"{type(exc).__name__}: {exc}"
-            )
-        }
+        error = (
+            f"{type(exc).__name__}: {exc}"
+        )
 
     with get_connection() as conn:
 
@@ -406,121 +390,244 @@ def check_certificate(cluster):
             INSERT OR REPLACE INTO certificate_results (
                 cluster_id,
                 expiry_date,
-                issuer,
-                fingerprint,
-                tls_valid,
                 error,
                 checked_at
             )
-            VALUES (?, ?, ?, ?, ?, ?, ?)
+            VALUES (?, ?, ?, ?)
         """, (
-            cluster_id,
-            result["expiry_date"],
-            result["issuer"],
-            result["fingerprint"],
-            result["tls_valid"],
-            result["error"],
+            cluster["id"],
+            expiry_date,
+            error,
             checked_at
         ))
 
-    return result
+    return {
+        "expiry_date": expiry_date,
+        "error": error,
+        "checked_at": checked_at
+    }
 
 
-# =========================================================
-# REFRESH CERTIFICATES
-# =========================================================
+# ============================================================
+# REFRESH STATE
+# ============================================================
 
-def refresh_certificates(force=False):
 
-    clusters = load_clusters()
+def update_refresh_state(**values):
 
-    if clusters.empty:
-        return 0
+    with refresh_state_lock:
 
-    existing = load_results().set_index("id")
+        refresh_state.update(values)
 
-    current_time = datetime.now(timezone.utc)
 
-    due_clusters = []
+def get_refresh_state():
 
-    for _, cluster in clusters.iterrows():
+    with refresh_state_lock:
 
-        last_check = existing.loc[
-            cluster["id"],
-            "checked_at"
-        ]
+        state = refresh_state.copy()
 
-        if force or pd.isna(last_check):
+    total = state["total"]
+    completed = state["completed"]
 
-            due_clusters.append(cluster)
+    if total > 0:
 
-        else:
-
-            try:
-
-                last_time = datetime.fromisoformat(
-                    str(last_check)
-                )
-
-                elapsed = (
-                    current_time - last_time
-                ).total_seconds()
-
-                if elapsed >= CHECK_INTERVAL_HOURS * 3600:
-                    due_clusters.append(cluster)
-
-            except (ValueError, TypeError):
-
-                due_clusters.append(cluster)
-
-    if not due_clusters:
-        return 0
-
-    progress = None
-
-    if force:
-
-        progress = st.progress(
-            0,
-            text="Checking certificates..."
+        percentage = round(
+            completed * 100 / total
         )
 
-    total = len(due_clusters)
+    elif state["finished"] and not state["error"]:
 
-    for index, cluster in enumerate(
-        due_clusters,
-        start=1
-    ):
+        percentage = 100
 
-        if progress is not None:
+    else:
 
-            progress.progress(
-                index / total,
-                text=(
-                    f"Checking {index}/{total}: "
+        percentage = 0
+
+    state["percentage"] = percentage
+
+    return state
+
+
+# ============================================================
+# CERTIFICATE REFRESH
+# ============================================================
+
+
+def refresh_worker(force=True):
+
+    try:
+
+        clusters = load_clusters()
+
+        if not force:
+
+            now = datetime.now(timezone.utc)
+
+            with get_connection() as conn:
+
+                previous = {
+                    row["cluster_id"]: row["checked_at"]
+                    for row in conn.execute("""
+                        SELECT cluster_id, checked_at
+                        FROM certificate_results
+                    """)
+                }
+
+            due_clusters = []
+
+            for cluster in clusters:
+
+                last_checked = previous.get(
+                    cluster["id"]
+                )
+
+                due = not last_checked
+
+                if not due:
+
+                    try:
+
+                        previous_time = datetime.fromisoformat(
+                            last_checked
+                        )
+
+                        elapsed = (
+                            now - previous_time
+                        ).total_seconds()
+
+                        due = elapsed >= CHECK_INTERVAL_SECONDS
+
+                    except Exception:
+
+                        due = True
+
+                if due:
+                    due_clusters.append(cluster)
+
+            clusters = due_clusters
+
+        total = len(clusters)
+
+        update_refresh_state(
+            total=total,
+            completed=0
+        )
+
+        for index, cluster in enumerate(
+            clusters,
+            start=1
+        ):
+
+            update_refresh_state(
+                current=(
                     f"{cluster['cluster_name']} "
                     f"({cluster['certificate_type']})"
                 )
             )
 
-        check_certificate(cluster)
+            try:
 
-    if progress is not None:
-        progress.empty()
+                check_certificate(cluster)
 
-    return total
+            except Exception:
+
+                app.logger.exception(
+                    "Certificate check failed for %s",
+                    cluster["cluster_name"]
+                )
+
+            update_refresh_state(
+                completed=index
+            )
+
+    except Exception as exc:
+
+        app.logger.exception(
+            "Certificate refresh failed"
+        )
+
+        update_refresh_state(
+            error=str(exc)
+        )
+
+    finally:
+
+        update_refresh_state(
+            running=False,
+            finished=True,
+            current="",
+            finished_at=datetime.now(
+                timezone.utc
+            ).isoformat()
+        )
+
+        refresh_lock.release()
 
 
-# =========================================================
-# CERTIFICATE EXPIRY STATUS
-# =========================================================
+def start_refresh(force=True):
 
-def get_status(days):
+    acquired = refresh_lock.acquire(
+        blocking=False
+    )
 
-    if pd.isna(days):
+    if not acquired:
+        return False
+
+    update_refresh_state(
+        running=True,
+        total=0,
+        completed=0,
+        current="Preparing certificate checks...",
+        finished=False,
+        error=None,
+        started_at=datetime.now(
+            timezone.utc
+        ).isoformat(),
+        finished_at=None
+    )
+
+    worker = threading.Thread(
+        target=refresh_worker,
+        args=(force,),
+        daemon=True
+    )
+
+    worker.start()
+
+    return True
+
+
+# ============================================================
+# BACKGROUND MONITORING
+# ============================================================
+
+
+def background_monitor():
+
+    while True:
+
+        try:
+
+            start_refresh(force=False)
+
+        except Exception:
+
+            app.logger.exception(
+                "Background monitoring error"
+            )
+
+        time.sleep(300)
+
+
+# ============================================================
+# CERTIFICATE STATUS
+# ============================================================
+
+
+def calculate_status(days):
+
+    if days is None:
         return "Unknown"
-
-    days = int(days)
 
     if days < 0:
         return "Expired"
@@ -543,843 +650,281 @@ def get_status(days):
     return "Healthy"
 
 
-# =========================================================
-# CONNECTION STATUS
-# =========================================================
+# ============================================================
+# DASHBOARD DATA
+# ============================================================
 
-def get_connection_status(row):
 
-    if pd.isna(row["checked_at"]):
-        return "Not Checked"
+def certificate_data():
 
-    if pd.notna(row["error"]):
+    with get_connection() as conn:
 
-        error = str(row["error"]).lower()
+        rows = conn.execute("""
+            SELECT
+                c.id,
+                c.cluster_name,
+                c.certificate_type,
+                c.endpoint_url,
+                r.expiry_date,
+                r.error,
+                r.checked_at
+            FROM clusters c
+            LEFT JOIN certificate_results r
+                ON c.id = r.cluster_id
+            ORDER BY c.cluster_name
+        """).fetchall()
 
-        if (
-            "timed out" in error
-            or "timeout" in error
-        ):
-            return "Connection Timeout"
+    results = []
 
-        if (
-            "dns failure" in error
-            or "gaierror" in error
-            or "getaddrinfo" in error
-        ):
-            return "DNS Failure"
+    today = datetime.now(
+        timezone.utc
+    ).date()
 
-        return "Failed"
+    for row in rows:
 
-    return "Connected"
+        row = dict(row)
 
+        expiry_year = None
+        expiry_month = None
+        expiry_day = None
+        days_left = None
 
-# =========================================================
-# PREPARE DASHBOARD DATA
-# =========================================================
-
-def prepare_dashboard_data():
-
-    df = load_results()
-
-    if df.empty:
-        return df
-
-    expiry = pd.to_datetime(
-        df["expiry_date"],
-        utc=True,
-        errors="coerce"
-    )
-
-    today = pd.Timestamp.now(
-        tz="UTC"
-    ).normalize()
-
-    df["Days Left"] = (
-        expiry.dt.normalize() - today
-    ).dt.days.astype("Int64")
-
-    df["Expire Year"] = (
-        expiry.dt.year.astype("Int64")
-    )
-
-    df["Expire Month"] = (
-        expiry.dt.month_name()
-    )
-
-    df["Expire Date"] = (
-        expiry.dt.day.astype("Int64")
-    )
-
-    df["Status"] = (
-        df["Days Left"].apply(get_status)
-    )
-
-    df["Connection Status"] = df.apply(
-        get_connection_status,
-        axis=1
-    )
-
-    return df
-
-
-# =========================================================
-# DISPLAY CERTIFICATE TABLE
-# =========================================================
-
-def display_certificate_table(
-    df,
-    cert_type,
-    key_prefix=""
-):
-
-    filtered = df[
-        df["certificate_type"] == cert_type
-    ].copy()
-
-    if filtered.empty:
-
-        st.info(
-            f"No {cert_type} certificates configured."
-        )
-
-        return
-
-    search = st.text_input(
-        f"Search {cert_type} clusters",
-        key=f"search_{key_prefix}_{cert_type}"
-    )
-
-    if search:
-
-        filtered = filtered[
-            filtered["cluster_name"].str.contains(
-                search,
-                case=False,
-                na=False,
-                regex=False
-            )
-        ]
-
-    status_filter = st.multiselect(
-        "Filter by expiry status",
-        [
-            "Healthy",
-            "Attention",
-            "Warning",
-            "Critical",
-            "Urgent",
-            "Expires Today",
-            "Expired",
-            "Unknown"
-        ],
-        key=f"filter_{key_prefix}_{cert_type}"
-    )
-
-    if status_filter:
-
-        filtered = filtered[
-            filtered["Status"].isin(status_filter)
-        ]
-
-    url_column = (
-        "API URL"
-        if cert_type == "API"
-        else "Console URL"
-    )
-
-    display = filtered[[
-        "cluster_name",
-        "endpoint_url",
-        "Expire Year",
-        "Expire Month",
-        "Expire Date",
-        "Days Left",
-        "Status",
-        "Connection Status",
-        "tls_valid",
-        "error",
-        "checked_at"
-    ]].copy()
-
-    display.columns = [
-        "Cluster Name",
-        url_column,
-        "Expire Year",
-        "Expire Month",
-        "Expire Date",
-        "Days Left",
-        "Status",
-        "Connection Status",
-        "TLS Validation",
-        "Error",
-        "Last Checked UTC"
-    ]
-
-    st.dataframe(
-        display,
-        use_container_width=True,
-        hide_index=True,
-        column_config={
-            "Days Left":
-                st.column_config.NumberColumn(
-                    "Days Left",
-                    format="%d"
-                )
-        }
-    )
-
-    st.caption(
-        "Days Left is calculated using UTC. "
-        "Negative values indicate expired certificates. "
-        "Unknown means expiry information could not "
-        "be retrieved."
-    )
-
-
-# =========================================================
-# EXCEL REPORT GENERATION
-# =========================================================
-
-def create_excel_report(df):
-
-    output = io.BytesIO()
-
-    with pd.ExcelWriter(
-        output,
-        engine="openpyxl"
-    ) as writer:
-
-        for cert_type, sheet_name in [
-            ("API", "API Certificates"),
-            ("Console", "Console Certificates")
-        ]:
-
-            subset = df[
-                df["certificate_type"] == cert_type
-            ].copy()
-
-            url_name = (
-                "API URL"
-                if cert_type == "API"
-                else "Console URL"
-            )
-
-            columns = [
-                "cluster_name",
-                "endpoint_url",
-                "Expire Year",
-                "Expire Month",
-                "Expire Date",
-                "Days Left",
-                "Status",
-                "Connection Status",
-                "tls_valid",
-                "error",
-                "checked_at"
-            ]
-
-            report = subset[columns].copy()
-
-            report.columns = [
-                "Cluster Name",
-                url_name,
-                "Expire Year",
-                "Expire Month",
-                "Expire Date",
-                "Days Left",
-                "Status",
-                "Connection Status",
-                "TLS Validation",
-                "Error",
-                "Last Checked UTC"
-            ]
-
-            report.to_excel(
-                writer,
-                sheet_name=sheet_name,
-                index=False
-            )
-
-            worksheet = writer.sheets[sheet_name]
-
-            worksheet.freeze_panes = "A2"
-            worksheet.auto_filter.ref = (
-                worksheet.dimensions
-            )
-
-            for column_cells in worksheet.columns:
-
-                letter = (
-                    column_cells[0].column_letter
-                )
-
-                max_length = max(
-                    len(str(cell.value or ""))
-                    for cell in column_cells
-                )
-
-                worksheet.column_dimensions[
-                    letter
-                ].width = min(
-                    max(max_length + 2, 14),
-                    60
-                )
-
-    output.seek(0)
-
-    return output.getvalue()
-
-
-# =========================================================
-# NORMALIZE EXCEL COLUMN NAMES
-# =========================================================
-
-def normalize_excel_columns(df):
-
-    df = df.copy()
-
-    df.columns = [
-        str(column)
-        .strip()
-        .lower()
-        .replace(" ", "")
-        for column in df.columns
-    ]
-
-    return df
-
-
-# =========================================================
-# SIDEBAR NAVIGATION
-# =========================================================
-
-st.sidebar.title("🔐 VCC")
-st.sidebar.subheader("Certificate Expire")
-
-st.sidebar.divider()
-
-page = st.sidebar.radio(
-    "Navigation",
-    [
-        "Dashboard",
-        "API Certificates",
-        "Console Certificates",
-        "Manage Clusters",
-        "Download Reports",
-        "Settings"
-    ]
-)
-
-st.sidebar.divider()
-
-st.sidebar.caption(
-    "Volvo Cars | OpenShift Monitoring"
-)
-
-
-# =========================================================
-# MAIN DASHBOARD
-# =========================================================
-
-if page == "Dashboard":
-
-    st.title("🔐 VCC Certificate Expire")
-
-    st.caption(
-        "Volvo Cars | OpenShift SSL/TLS "
-        "Certificate Monitoring"
-    )
-
-    if st.button(
-        "🔄 Refresh Live Data",
-        type="primary"
-    ):
-
-        checked = refresh_certificates(
-            force=True
-        )
-
-        st.success(
-            f"Checked {checked} endpoints."
-        )
-
-    @st.fragment(run_every="5m")
-    def live_dashboard():
-
-        refresh_certificates(force=False)
-
-        df = prepare_dashboard_data()
-
-        if df.empty:
-
-            st.warning(
-                "No clusters configured. "
-                "Go to Manage Clusters."
-            )
-
-            return
-
-        total_clusters = (
-            df["cluster_name"].nunique()
-        )
-
-        total_endpoints = len(df)
-
-        healthy = (
-            df["Status"] == "Healthy"
-        ).sum()
-
-        expiring_30 = (
-            df["Days Left"].between(0, 30)
-        ).sum()
-
-        expiring_15 = (
-            df["Days Left"].between(0, 15)
-        ).sum()
-
-        expired = (
-            df["Status"] == "Expired"
-        ).sum()
-
-        failed = df[
-            "Connection Status"
-        ].isin([
-            "Connection Timeout",
-            "DNS Failure",
-            "Failed"
-        ]).sum()
-
-        cards = st.columns(7)
-
-        cards[0].metric(
-            "Total Clusters",
-            int(total_clusters)
-        )
-
-        cards[1].metric(
-            "Total Endpoints",
-            int(total_endpoints)
-        )
-
-        cards[2].metric(
-            "Healthy",
-            int(healthy)
-        )
-
-        cards[3].metric(
-            "Expiring ≤30 Days",
-            int(expiring_30)
-        )
-
-        cards[4].metric(
-            "Expiring ≤15 Days",
-            int(expiring_15)
-        )
-
-        cards[5].metric(
-            "Expired",
-            int(expired)
-        )
-
-        cards[6].metric(
-            "Connection Failures",
-            int(failed)
-        )
-
-        st.caption(
-            "Certificates expiring within 15 days "
-            "are also included in the 30-day count."
-        )
-
-        st.divider()
-
-        st.subheader(
-            "Certificate Monitoring"
-        )
-
-        tab1, tab2 = st.tabs([
-            "🔐 API Certificates",
-            "🌐 Console Certificates"
-        ])
-
-        with tab1:
-
-            display_certificate_table(
-                df,
-                "API",
-                "dashboard"
-            )
-
-        with tab2:
-
-            display_certificate_table(
-                df,
-                "Console",
-                "dashboard"
-            )
-
-        st.divider()
-
-        st.subheader(
-            "⚠️ Certificate Expiry Alerts"
-        )
-
-        alerts = df[
-            df["Status"].isin([
-                "Attention",
-                "Warning",
-                "Critical",
-                "Urgent",
-                "Expires Today",
-                "Expired"
-            ])
-        ].copy()
-
-        if alerts.empty:
-
-            st.success(
-                "No retrieved certificates "
-                "are within the 90-day alert window."
-            )
-
-        else:
-
-            alerts = alerts.sort_values(
-                "Days Left",
-                na_position="last"
-            )
-
-            st.dataframe(
-                alerts[[
-                    "cluster_name",
-                    "certificate_type",
-                    "Days Left",
-                    "Status"
-                ]].rename(columns={
-                    "cluster_name":
-                        "Cluster Name",
-                    "certificate_type":
-                        "Certificate Type"
-                }),
-                use_container_width=True,
-                hide_index=True
-            )
-
-        latest = pd.to_datetime(
-            df["checked_at"],
-            utc=True,
-            errors="coerce"
-        ).max()
-
-        if pd.notna(latest):
-
-            st.caption(
-                "Latest certificate check: "
-                + latest.strftime(
-                    "%Y-%m-%d %H:%M UTC"
-                )
-            )
-
-        st.caption(
-            "Dashboard refreshes every 5 minutes "
-            "while open. Certificate endpoints are "
-            "rechecked after 6 hours."
-        )
-
-    live_dashboard()
-
-
-# =========================================================
-# API CERTIFICATE PAGE
-# =========================================================
-
-elif page == "API Certificates":
-
-    st.title(
-        "🔐 API Certificate Monitoring"
-    )
-
-    df = prepare_dashboard_data()
-
-    if df.empty:
-
-        st.info(
-            "No certificate data available."
-        )
-
-    else:
-
-        display_certificate_table(
-            df,
-            "API",
-            "api_page"
-        )
-
-
-# =========================================================
-# CONSOLE CERTIFICATE PAGE
-# =========================================================
-
-elif page == "Console Certificates":
-
-    st.title(
-        "🌐 Console Certificate Monitoring"
-    )
-
-    df = prepare_dashboard_data()
-
-    if df.empty:
-
-        st.info(
-            "No certificate data available."
-        )
-
-    else:
-
-        display_certificate_table(
-            df,
-            "Console",
-            "console_page"
-        )
-
-
-# =========================================================
-# MANAGE CLUSTERS
-# =========================================================
-
-elif page == "Manage Clusters":
-
-    st.title("🖥️ Manage Clusters")
-
-    tab1, tab2, tab3 = st.tabs([
-        "Upload Excel",
-        "Add / Update Cluster",
-        "View / Delete Clusters"
-    ])
-
-    # -----------------------------------------------------
-    # EXCEL UPLOAD
-    # -----------------------------------------------------
-
-    with tab1:
-
-        st.subheader(
-            "Upload Cluster Excel"
-        )
-
-        st.info(
-            "Upload Excel once. Cluster URLs "
-            "are saved in the SQLite database."
-        )
-
-        uploaded_file = st.file_uploader(
-            "Choose Excel file",
-            type=["xlsx", "xls"]
-        )
-
-        if uploaded_file is not None:
+        if row["expiry_date"]:
 
             try:
 
-                excel = pd.ExcelFile(
-                    uploaded_file
+                expiry = datetime.fromisoformat(
+                    row["expiry_date"]
                 )
 
-                if len(excel.sheet_names) < 2:
+                expiry_year = expiry.year
 
-                    st.error(
-                        "Excel must contain "
-                        "at least two sheets."
-                    )
+                expiry_month = expiry.strftime("%B")
 
-                else:
+                expiry_day = expiry.day
 
-                    console_df = pd.read_excel(
-                        excel,
-                        sheet_name=0
-                    )
+                days_left = (
+                    expiry.date() - today
+                ).days
 
-                    api_df = pd.read_excel(
-                        excel,
-                        sheet_name=1
-                    )
+            except Exception:
+                pass
 
-                    console_df = (
-                        normalize_excel_columns(
-                            console_df
-                        )
-                    )
+        checked_at = row["checked_at"]
 
-                    api_df = (
-                        normalize_excel_columns(
-                            api_df
-                        )
-                    )
+        if checked_at:
 
-                    required_console = {
-                        "clustername",
-                        "consoleurl"
-                    }
+            try:
 
-                    required_api = {
-                        "clustername",
-                        "apiurl"
-                    }
+                checked_at = datetime.fromisoformat(
+                    checked_at
+                ).strftime("%Y-%m-%d %H:%M")
 
-                    valid_console = (
-                        required_console.issubset(
-                            console_df.columns
-                        )
-                    )
+            except Exception:
+                pass
 
-                    valid_api = (
-                        required_api.issubset(
-                            api_df.columns
-                        )
-                    )
+        results.append({
+            "id": row["id"],
+            "cluster_name": row["cluster_name"],
+            "certificate_type": row["certificate_type"],
+            "url": row["endpoint_url"],
+            "expire_year": expiry_year,
+            "expire_month": expiry_month,
+            "expire_date": expiry_day,
+            "days_left": days_left,
+            "status": calculate_status(days_left),
+            "last_checked": checked_at,
+            "error": row["error"]
+        })
 
-                    if not valid_console or not valid_api:
+    return results
 
-                        st.error(
-                            "Invalid Excel format. "
-                            "Sheet 1 requires Cluster Name "
-                            "and Console URL. "
-                            "Sheet 2 requires Cluster Name "
-                            "and API URL."
-                        )
 
-                    else:
+# ============================================================
+# REST APIs
+# ============================================================
 
-                        st.success(
-                            "Excel format validated."
-                        )
 
-                        st.write("Console URLs")
+@app.route("/api/certificates")
+@require_auth
+def api_certificates():
 
-                        st.dataframe(
-                            console_df,
-                            use_container_width=True
-                        )
+    return jsonify(
+        certificate_data()
+    )
 
-                        st.write("API URLs")
 
-                        st.dataframe(
-                            api_df,
-                            use_container_width=True
-                        )
+@app.route("/api/clusters", methods=["GET"])
+@require_auth
+def api_clusters():
 
-                        if st.button(
-                            "Save Cluster Details"
-                        ):
+    return jsonify(
+        load_clusters()
+    )
 
-                            saved = 0
-                            errors = []
 
-                            sources = [
-                                (
-                                    "Console",
-                                    console_df,
-                                    "consoleurl"
-                                ),
-                                (
-                                    "API",
-                                    api_df,
-                                    "apiurl"
-                                )
-                            ]
+@app.route("/api/clusters", methods=["POST"])
+@require_auth
+def api_add_cluster():
 
-                            for (
-                                cert_type,
-                                frame,
-                                url_column
-                            ) in sources:
+    data = request.get_json(
+        silent=True
+    ) or {}
 
-                                for row_number, row in (
-                                    frame.iterrows()
-                                ):
+    try:
 
-                                    name = row[
-                                        "clustername"
-                                    ]
-
-                                    url = row[
-                                        url_column
-                                    ]
-
-                                    if (
-                                        pd.isna(name)
-                                        or pd.isna(url)
-                                    ):
-                                        continue
-
-                                    try:
-
-                                        save_cluster(
-                                            name,
-                                            cert_type,
-                                            url
-                                        )
-
-                                        saved += 1
-
-                                    except Exception as exc:
-
-                                        errors.append(
-                                            f"{cert_type} "
-                                            f"row {row_number + 2}: "
-                                            f"{exc}"
-                                        )
-
-                            st.success(
-                                f"Saved or updated "
-                                f"{saved} endpoints."
-                            )
-
-                            for error in errors:
-                                st.error(error)
-
-            except Exception as exc:
-
-                st.error(
-                    f"Excel processing failed: {exc}"
-                )
-
-    # -----------------------------------------------------
-    # ADD / UPDATE CLUSTER
-    # -----------------------------------------------------
-
-    with tab2:
-
-        st.subheader(
-            "Add or Update Cluster"
+        save_cluster(
+            data.get("cluster_name", ""),
+            data.get("certificate_type", ""),
+            data.get("endpoint_url", "")
         )
 
-        with st.form("cluster_form"):
+        return jsonify({
+            "message": "Cluster saved successfully"
+        })
 
-            name = st.text_input(
-                "Cluster Name"
+    except ValueError as exc:
+
+        return jsonify({
+            "error": str(exc)
+        }), 400
+
+
+@app.route(
+    "/api/clusters/<int:cluster_id>",
+    methods=["DELETE"]
+)
+@require_auth
+def api_delete_cluster(cluster_id):
+
+    deleted = delete_cluster(cluster_id)
+
+    if not deleted:
+
+        return jsonify({
+            "error": "Cluster not found"
+        }), 404
+
+    return jsonify({
+        "message": "Cluster deleted successfully"
+    })
+
+
+# ============================================================
+# REFRESH APIs
+# ============================================================
+
+
+@app.route(
+    "/api/certificates/refresh",
+    methods=["POST"]
+)
+@require_auth
+def api_refresh():
+
+    started = start_refresh(
+        force=True
+    )
+
+    if not started:
+
+        return jsonify({
+            "message": "Certificate refresh already running"
+        }), 409
+
+    return jsonify({
+        "message": "Certificate refresh started"
+    }), 202
+
+
+@app.route(
+    "/api/certificates/refresh/status"
+)
+@require_auth
+def api_refresh_status():
+
+    return jsonify(
+        get_refresh_state()
+    )
+
+
+# ============================================================
+# EXCEL IMPORT
+# ============================================================
+
+
+@app.route(
+    "/api/clusters/import",
+    methods=["POST"]
+)
+@require_auth
+def import_excel():
+
+    uploaded_file = request.files.get(
+        "file"
+    )
+
+    if not uploaded_file:
+
+        return jsonify({
+            "error": "No Excel file uploaded"
+        }), 400
+
+    try:
+
+        excel = pd.ExcelFile(
+            uploaded_file
+        )
+
+        if len(excel.sheet_names) < 2:
+
+            raise ValueError(
+                "Excel must contain two sheets"
             )
 
-            cert_type = st.selectbox(
-                "Certificate Type",
-                ["API", "Console"]
+        saved = 0
+        errors = []
+
+        sources = [
+            (0, "Console", "consoleurl"),
+            (1, "API", "apiurl")
+        ]
+
+        for sheet_index, cert_type, url_column in sources:
+
+            df = pd.read_excel(
+                excel,
+                sheet_name=sheet_index
             )
 
-            url = st.text_input(
-                "Endpoint URL",
-                placeholder=(
-                    "https://api.example.com:6443"
+            df.columns = [
+                str(column)
+                .strip()
+                .lower()
+                .replace(" ", "")
+                for column in df.columns
+            ]
+
+            required = {
+                "clustername",
+                url_column
+            }
+
+            if not required.issubset(
+                df.columns
+            ):
+
+                raise ValueError(
+                    f"Invalid columns in {cert_type} sheet"
                 )
-            )
 
-            submitted = (
-                st.form_submit_button(
-                    "Save Cluster"
-                )
-            )
+            for index, row in df.iterrows():
 
-            if submitted:
+                name = row["clustername"]
+                url = row[url_column]
+
+                if pd.isna(name) or pd.isna(url):
+                    continue
 
                 try:
 
@@ -1389,186 +934,2119 @@ elif page == "Manage Clusters":
                         url
                     )
 
-                    st.success(
-                        "Cluster saved successfully."
-                    )
+                    saved += 1
 
                 except Exception as exc:
 
-                    st.error(str(exc))
+                    errors.append(
+                        f"{cert_type} row {index + 2}: {exc}"
+                    )
 
-    # -----------------------------------------------------
-    # VIEW / DELETE CLUSTERS
-    # -----------------------------------------------------
+        return jsonify({
+            "saved": saved,
+            "errors": errors
+        })
 
-    with tab3:
+    except Exception as exc:
 
-        st.subheader(
-            "Configured Clusters"
+        return jsonify({
+            "error": str(exc)
+        }), 400
+
+
+# ============================================================
+# EXCEL EXPORT
+# ============================================================
+
+
+@app.route("/api/certificates/export")
+@require_auth
+def export_excel():
+
+    data = certificate_data()
+
+    output = io.BytesIO()
+
+    columns = {
+        "cluster_name": "Cluster Name",
+        "url": "URL",
+        "expire_year": "Expire Year",
+        "expire_month": "Expire Month",
+        "expire_date": "Expire Date",
+        "days_left": "Days Left",
+        "status": "Status",
+        "last_checked": "Last Checked UTC"
+    }
+
+    with pd.ExcelWriter(
+        output,
+        engine="openpyxl"
+    ) as writer:
+
+        for cert_type in (
+            "API",
+            "Console"
+        ):
+
+            subset = [
+                row
+                for row in data
+                if row["certificate_type"] == cert_type
+            ]
+
+            df = pd.DataFrame(
+                subset
+            )
+
+            if df.empty:
+
+                df = pd.DataFrame(
+                    columns=columns.keys()
+                )
+
+            df = df[
+                list(columns.keys())
+            ]
+
+            df = df.rename(
+                columns=columns
+            )
+
+            df.to_excel(
+                writer,
+                sheet_name=f"{cert_type} Certificates",
+                index=False
+            )
+
+    output.seek(0)
+
+    return send_file(
+        output,
+        as_attachment=True,
+        download_name="VCC_Certificate_Report.xlsx",
+        mimetype=(
+            "application/vnd.openxmlformats-officedocument."
+            "spreadsheetml.sheet"
         )
+    )
 
-        clusters = load_clusters()
 
-        if clusters.empty:
+# ============================================================
+# HTML + CSS + JAVASCRIPT
+# ============================================================
 
-            st.info(
-                "No clusters configured."
-            )
 
-        else:
+HTML = """
+<!DOCTYPE html>
+<html lang="en">
 
-            st.dataframe(
-                clusters,
-                use_container_width=True,
-                hide_index=True
-            )
+<head>
 
-            options = {
-                (
-                    f"{row['cluster_name']} | "
-                    f"{row['certificate_type']} | "
-                    f"{row['endpoint_url']} "
-                    f"(ID {row['id']})"
-                ): int(row["id"])
-                for _, row in clusters.iterrows()
+<meta charset="UTF-8">
+
+<meta name="viewport"
+content="width=device-width, initial-scale=1.0">
+
+<title>VCC Certificate Expire</title>
+
+<style>
+
+* {
+    box-sizing: border-box;
+}
+
+body {
+    margin: 0;
+    background: #080f1d;
+    color: #e5edf8;
+    font-family: Arial, Helvetica, sans-serif;
+}
+
+.sidebar {
+    width: 255px;
+    height: 100vh;
+    position: fixed;
+    background: #070e1b;
+    padding: 28px 12px;
+    border-right: 1px solid #182b44;
+}
+
+.logo {
+    font-size: 29px;
+    font-weight: bold;
+    padding: 8px 16px;
+}
+
+.subtitle {
+    font-size: 14px;
+    color: #aab9cc;
+    padding-left: 16px;
+    margin-bottom: 42px;
+}
+
+.nav {
+    display: block;
+    width: 100%;
+    padding: 16px;
+    margin-bottom: 12px;
+    background: transparent;
+    color: #e5edf8;
+    border: 0;
+    border-radius: 9px;
+    text-align: left;
+    font-size: 17px;
+    cursor: pointer;
+}
+
+.nav:hover {
+    background: #142b49;
+}
+
+.nav.active {
+    background: #0754c8;
+    color: white;
+}
+
+.main {
+    margin-left: 255px;
+    padding: 25px 30px;
+}
+
+.header {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 20px;
+    flex-wrap: wrap;
+}
+
+h1 {
+    font-size: 36px;
+    margin: 0 0 7px;
+}
+
+.description {
+    color: #aab9cc;
+    font-size: 18px;
+}
+
+button {
+    cursor: pointer;
+}
+
+button:disabled {
+    opacity: 0.6;
+    cursor: not-allowed;
+}
+
+.primary {
+    background: #0759db;
+    border: none;
+    color: white;
+    padding: 14px 22px;
+    border-radius: 9px;
+    font-size: 15px;
+    font-weight: bold;
+}
+
+.primary:hover {
+    background: #146bec;
+}
+
+.cards {
+    display: grid;
+    grid-template-columns: repeat(6, minmax(0, 1fr));
+    gap: 14px;
+    margin-top: 35px;
+}
+
+.card {
+    background: #101e31;
+    border: 1px solid #304963;
+    border-radius: 11px;
+    padding: 20px;
+    cursor: pointer;
+    transition: transform 0.2s, border-color 0.2s;
+    text-align: left;
+    color: inherit;
+    font-family: inherit;
+    width: 100%;
+}
+
+.card:hover {
+    transform: translateY(-3px);
+    border-color: #3287ff;
+}
+
+.card.selected {
+    border: 2px solid #3287ff;
+    background: #152b48;
+}
+
+.card-label {
+    color: #b8c8d9;
+    font-size: 14px;
+    margin-bottom: 14px;
+}
+
+.card-value {
+    font-size: 34px;
+    font-weight: bold;
+}
+
+.panel {
+    background: #101e31;
+    border: 1px solid #304963;
+    border-radius: 12px;
+    padding: 22px;
+    margin-top: 30px;
+}
+
+.panel h2 {
+    margin-top: 0;
+    font-size: 26px;
+}
+
+.tabs {
+    display: flex;
+    gap: 30px;
+    border-bottom: 1px solid #304963;
+    margin-bottom: 22px;
+}
+
+.tab {
+    background: none;
+    border: none;
+    color: #b8c8d9;
+    padding: 14px 5px;
+    font-size: 17px;
+}
+
+.tab.active {
+    color: #59a3ff;
+    border-bottom: 4px solid #3287ff;
+    font-weight: bold;
+}
+
+.toolbar {
+    display: flex;
+    gap: 12px;
+    margin-bottom: 20px;
+    flex-wrap: wrap;
+    align-items: center;
+}
+
+input, select {
+    background: #0b1829;
+    border: 1px solid #38516d;
+    color: #e5edf8;
+    padding: 13px;
+    border-radius: 8px;
+    font-size: 14px;
+}
+
+input:focus, select:focus, button:focus-visible {
+    outline: 2px solid #3287ff;
+    outline-offset: 2px;
+}
+
+.search {
+    width: 350px;
+    max-width: 100%;
+}
+
+.table-wrap {
+    overflow-x: auto;
+}
+
+table {
+    width: 100%;
+    border-collapse: collapse;
+    min-width: 1050px;
+}
+
+th {
+    background: #192c43;
+    text-align: left;
+    padding: 15px 12px;
+    white-space: nowrap;
+    font-size: 13px;
+}
+
+td {
+    padding: 15px 12px;
+    border-bottom: 1px solid #2b4058;
+    font-size: 13px;
+}
+
+tr:hover td {
+    background: #15283e;
+}
+
+.url {
+    color: #62adff;
+    overflow-wrap: anywhere;
+}
+
+.badge {
+    display: inline-block;
+    padding: 7px 12px;
+    border-radius: 8px;
+    font-weight: bold;
+    white-space: nowrap;
+}
+
+.Healthy {
+    background: #104e2b;
+    color: #85f3a8;
+}
+
+.Attention {
+    background: #163e66;
+    color: #8fc9ff;
+}
+
+.Warning {
+    background: #645115;
+    color: #ffe082;
+}
+
+.Critical {
+    background: #663c0b;
+    color: #ffbb65;
+}
+
+.Urgent, .Expired, .ExpiresToday {
+    background: #672027;
+    color: #ff9999;
+}
+
+.Unknown {
+    background: #374151;
+    color: #d1d5db;
+}
+
+.hidden {
+    display: none !important;
+}
+
+.form-grid {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 15px;
+    margin-bottom: 20px;
+}
+
+.form-grid input,
+.form-grid select {
+    width: 100%;
+}
+
+label {
+    display: block;
+    color: #b8c8d9;
+    margin-bottom: 8px;
+}
+
+.secondary {
+    background: #223b56;
+    color: white;
+    border: 1px solid #45617d;
+    padding: 11px 15px;
+    border-radius: 7px;
+}
+
+.danger {
+    background: #74252d;
+    color: white;
+    border: none;
+    padding: 9px 13px;
+    border-radius: 7px;
+}
+
+.message {
+    margin-top: 15px;
+    color: #85f3a8;
+    white-space: pre-wrap;
+}
+
+.muted {
+    color: #aab9cc;
+    margin-top: 18px;
+    font-size: 13px;
+}
+
+/* ========================================================
+   REFRESH PROGRESS BAR
+   ======================================================== */
+
+.progress-container {
+    margin-top: 22px;
+    padding: 18px;
+    background: #101e31;
+    border: 1px solid #304963;
+    border-radius: 10px;
+}
+
+.progress-text {
+    margin-bottom: 12px;
+    color: #dce9fa;
+    font-size: 15px;
+    font-weight: bold;
+}
+
+.progress-track {
+    width: 100%;
+    height: 16px;
+    background: #253a55;
+    border-radius: 10px;
+    overflow: hidden;
+}
+
+.progress-fill {
+    height: 100%;
+    width: 0%;
+    background: #3287ff;
+    transition: width 0.3s;
+}
+
+.progress-detail {
+    margin-top: 12px;
+    color: #aab9cc;
+    font-size: 13px;
+}
+
+/* ========================================================
+   SORTING
+   ======================================================== */
+
+.sortable {
+    cursor: pointer;
+    user-select: none;
+}
+
+.sortable:hover {
+    color: #59a3ff;
+}
+
+.sort-indicator {
+    color: #59a3ff;
+    margin-left: 5px;
+}
+
+/* ========================================================
+   FILTER INFORMATION
+   ======================================================== */
+
+.filter-info {
+    color: #8fc9ff;
+    margin-bottom: 14px;
+    font-size: 13px;
+}
+
+.clear-filter {
+    background: transparent;
+    border: 1px solid #45617d;
+    color: #8fc9ff;
+    padding: 6px 10px;
+    border-radius: 6px;
+    margin-left: 10px;
+}
+
+/* ========================================================
+   RESPONSIVE
+   ======================================================== */
+
+@media (max-width: 1100px) {
+
+    .cards {
+        grid-template-columns: repeat(3, 1fr);
+    }
+
+    .form-grid {
+        grid-template-columns: 1fr;
+    }
+}
+
+@media (max-width: 700px) {
+
+    .sidebar {
+        width: 100%;
+        height: auto;
+        position: relative;
+        padding: 15px;
+    }
+
+    .subtitle {
+        margin-bottom: 15px;
+    }
+
+    .main {
+        margin-left: 0;
+        padding: 20px 15px;
+    }
+
+    .cards {
+        grid-template-columns: repeat(2, 1fr);
+    }
+
+    h1 {
+        font-size: 27px;
+    }
+}
+
+</style>
+
+</head>
+
+<body>
+
+<!-- =====================================================
+     SIDEBAR
+     ===================================================== -->
+
+<aside class="sidebar">
+
+    <div class="logo">🔐 VCC</div>
+
+    <div class="subtitle">
+        Certificate Expire
+    </div>
+
+    <button
+        class="nav active"
+        id="homeNav"
+        onclick="showPage('home')">
+
+        ⌂ &nbsp; Home
+
+    </button>
+
+    <button
+        class="nav"
+        id="manageNav"
+        onclick="showPage('manage')">
+
+        ▤ &nbsp; Manage Clusters
+
+    </button>
+
+</aside>
+
+
+<main class="main">
+
+<!-- =====================================================
+     HOME PAGE
+     ===================================================== -->
+
+<section id="homePage">
+
+    <div class="header">
+
+        <div>
+
+            <h1>VCC Certificate Expire</h1>
+
+            <div class="description">
+                Volvo Cars | OpenShift Certificate Monitoring
+            </div>
+
+        </div>
+
+        <button
+            class="primary"
+            id="refreshButton"
+            onclick="refreshData()">
+
+            ⟳ Refresh Live Data
+
+        </button>
+
+    </div>
+
+
+    <!-- REFRESH PROGRESS -->
+
+    <div
+        id="refreshProgress"
+        class="progress-container hidden"
+        role="status"
+        aria-live="polite">
+
+        <div
+            class="progress-text"
+            id="progressText">
+
+            Preparing certificate checks...
+
+        </div>
+
+        <div class="progress-track">
+
+            <div
+                class="progress-fill"
+                id="progressFill">
+            </div>
+
+        </div>
+
+        <div
+            class="progress-detail"
+            id="currentEndpoint">
+        </div>
+
+    </div>
+
+
+    <!-- SUMMARY CARDS -->
+
+    <div class="cards">
+
+        <button class="card"
+            data-filter="all"
+            onclick="selectCard('all', this)">
+
+            <div class="card-label">
+                Total Clusters
+            </div>
+
+            <div class="card-value"
+                id="totalClusters">0</div>
+
+        </button>
+
+
+        <button class="card"
+            data-filter="all"
+            onclick="selectCard('all', this)">
+
+            <div class="card-label">
+                Total Endpoints
+            </div>
+
+            <div class="card-value"
+                id="totalEndpoints">0</div>
+
+        </button>
+
+
+        <button class="card"
+            data-filter="Healthy"
+            onclick="selectCard('Healthy', this)">
+
+            <div class="card-label">
+                Healthy
+            </div>
+
+            <div class="card-value"
+                id="healthy">0</div>
+
+        </button>
+
+
+        <button class="card"
+            data-filter="expiring30"
+            onclick="selectCard('expiring30', this)">
+
+            <div class="card-label">
+                Expiring ≤30 Days
+            </div>
+
+            <div class="card-value"
+                id="expiring30">0</div>
+
+        </button>
+
+
+        <button class="card"
+            data-filter="expiring15"
+            onclick="selectCard('expiring15', this)">
+
+            <div class="card-label">
+                Expiring ≤15 Days
+            </div>
+
+            <div class="card-value"
+                id="expiring15">0</div>
+
+        </button>
+
+
+        <button class="card"
+            data-filter="Expired"
+            onclick="selectCard('Expired', this)">
+
+            <div class="card-label">
+                Expired
+            </div>
+
+            <div class="card-value"
+                id="expired">0</div>
+
+        </button>
+
+    </div>
+
+
+    <!-- CERTIFICATE TABLE -->
+
+    <div class="panel">
+
+        <h2>Certificate Monitoring</h2>
+
+        <div class="tabs">
+
+            <button
+                class="tab active"
+                id="apiTab"
+                onclick="changeTab('API')">
+
+                API Certificates
+
+            </button>
+
+            <button
+                class="tab"
+                id="consoleTab"
+                onclick="changeTab('Console')">
+
+                Console Certificates
+
+            </button>
+
+        </div>
+
+
+        <div class="toolbar">
+
+            <input
+                class="search"
+                id="search"
+                placeholder="⌕ Search clusters"
+                oninput="renderTable()"
+            >
+
+            <select
+                id="statusFilter"
+                onchange="renderTable()">
+
+                <option value="">All Statuses</option>
+                <option>Healthy</option>
+                <option>Attention</option>
+                <option>Warning</option>
+                <option>Critical</option>
+                <option>Urgent</option>
+                <option>Expires Today</option>
+                <option>Expired</option>
+                <option>Unknown</option>
+
+            </select>
+
+            <button
+                class="secondary"
+                onclick="window.location.href='/api/certificates/export'">
+
+                Download Excel
+
+            </button>
+
+        </div>
+
+
+        <div
+            id="filterInfo"
+            class="filter-info hidden">
+
+            <span id="filterText"></span>
+
+            <button
+                class="clear-filter"
+                onclick="clearCardFilter()">
+
+                Clear Filter
+
+            </button>
+
+        </div>
+
+
+        <div class="table-wrap">
+
+            <table>
+
+                <thead>
+
+                    <tr>
+
+                        <th>Cluster Name</th>
+
+                        <th>URL</th>
+
+                        <th>Expire Year</th>
+
+                        <th>Expire Month</th>
+
+                        <th>Expire Date</th>
+
+                        <th
+                            class="sortable"
+                            id="daysSortHeader"
+                            onclick="toggleDaysSort()"
+                            title="Click to change sorting order">
+
+                            Days Left
+
+                            <span
+                                class="sort-indicator"
+                                id="sortIndicator">▲</span>
+
+                        </th>
+
+                        <th>Status</th>
+
+                        <th>Last Checked UTC</th>
+
+                    </tr>
+
+                </thead>
+
+                <tbody id="certificateTable"></tbody>
+
+            </table>
+
+        </div>
+
+        <div
+            class="muted"
+            id="lastUpdated">
+
+            Certificate data refreshes automatically.
+
+        </div>
+
+    </div>
+
+</section>
+
+
+<!-- =====================================================
+     MANAGE CLUSTERS PAGE
+     ===================================================== -->
+
+<section id="managePage" class="hidden">
+
+    <h1>Manage Clusters</h1>
+
+    <div class="description">
+
+        Add, update, import, or delete OpenShift endpoints.
+
+    </div>
+
+
+    <!-- ADD / UPDATE -->
+
+    <div class="panel">
+
+        <h2>Add / Update Cluster</h2>
+
+        <div class="form-grid">
+
+            <div>
+
+                <label for="clusterName">
+                    Cluster Name
+                </label>
+
+                <input
+                    id="clusterName"
+                    placeholder="Cluster name">
+
+            </div>
+
+            <div>
+
+                <label for="certificateType">
+                    Certificate Type
+                </label>
+
+                <select id="certificateType">
+
+                    <option value="API">API</option>
+
+                    <option value="Console">Console</option>
+
+                </select>
+
+            </div>
+
+            <div>
+
+                <label for="endpointURL">
+                    Endpoint URL
+                </label>
+
+                <input
+                    id="endpointURL"
+                    placeholder="https://api.example.com:6443">
+
+            </div>
+
+        </div>
+
+        <button
+            class="primary"
+            onclick="saveCluster()">
+
+            Save Cluster
+
+        </button>
+
+        <div
+            class="message"
+            id="saveMessage">
+        </div>
+
+    </div>
+
+
+    <!-- EXCEL IMPORT -->
+
+    <div class="panel">
+
+        <h2>Import Clusters from Excel</h2>
+
+        <p class="muted">
+
+            Sheet 1: Cluster Name, Console URL
+
+            <br>
+
+            Sheet 2: Cluster Name, API URL
+
+        </p>
+
+        <input
+            type="file"
+            id="excelFile"
+            accept=".xlsx,.xls">
+
+        <button
+            class="primary"
+            onclick="uploadExcel()">
+
+            Upload Excel
+
+        </button>
+
+        <div
+            class="message"
+            id="uploadMessage">
+        </div>
+
+    </div>
+
+
+    <!-- CONFIGURED CLUSTERS -->
+
+    <div class="panel">
+
+        <h2>Configured Clusters</h2>
+
+        <div class="table-wrap">
+
+            <table>
+
+                <thead>
+
+                    <tr>
+
+                        <th>Cluster Name</th>
+
+                        <th>Certificate Type</th>
+
+                        <th>URL</th>
+
+                        <th>Action</th>
+
+                    </tr>
+
+                </thead>
+
+                <tbody id="clustersTable"></tbody>
+
+            </table>
+
+        </div>
+
+    </div>
+
+</section>
+
+</main>
+
+
+<!-- =====================================================
+     JAVASCRIPT
+     ===================================================== -->
+
+<script>
+
+let certificates = [];
+
+let currentType = "API";
+
+let selectedCardFilter = "all";
+
+let sortAscending = true;
+
+let showingAllTypes = false;
+
+let refreshPolling = false;
+
+
+/* ========================================================
+   NAVIGATION
+   ======================================================== */
+
+
+function showPage(page) {
+
+    document.getElementById("homePage")
+        .classList.toggle(
+            "hidden",
+            page !== "home"
+        );
+
+    document.getElementById("managePage")
+        .classList.toggle(
+            "hidden",
+            page !== "manage"
+        );
+
+    document.getElementById("homeNav")
+        .classList.toggle(
+            "active",
+            page === "home"
+        );
+
+    document.getElementById("manageNav")
+        .classList.toggle(
+            "active",
+            page === "manage"
+        );
+
+    if (page === "manage") {
+
+        loadClusters();
+
+    }
+
+}
+
+
+/* ========================================================
+   CERTIFICATE TABS
+   ======================================================== */
+
+
+function changeTab(type) {
+
+    currentType = type;
+
+    showingAllTypes = false;
+
+    selectedCardFilter = "all";
+
+    document.querySelectorAll(".card")
+        .forEach(card => {
+
+            card.classList.remove("selected");
+
+        });
+
+    document.getElementById("apiTab")
+        .classList.toggle(
+            "active",
+            type === "API"
+        );
+
+    document.getElementById("consoleTab")
+        .classList.toggle(
+            "active",
+            type === "Console"
+        );
+
+    renderTable();
+
+}
+
+
+/* ========================================================
+   CLICKABLE SUMMARY CARDS
+   ======================================================== */
+
+
+function selectCard(filter, element) {
+
+    selectedCardFilter = filter;
+
+    showingAllTypes = true;
+
+    document.querySelectorAll(".card")
+        .forEach(card => {
+
+            card.classList.remove("selected");
+
+        });
+
+    element.classList.add("selected");
+
+    document.getElementById("search").value = "";
+
+    document.getElementById("statusFilter").value = "";
+
+    renderTable();
+
+    document.querySelector(".panel")
+        .scrollIntoView({
+            behavior: "smooth",
+            block: "start"
+        });
+
+}
+
+
+function clearCardFilter() {
+
+    selectedCardFilter = "all";
+
+    showingAllTypes = false;
+
+    document.querySelectorAll(".card")
+        .forEach(card => {
+
+            card.classList.remove("selected");
+
+        });
+
+    document.getElementById("search").value = "";
+
+    document.getElementById("statusFilter").value = "";
+
+    renderTable();
+
+}
+
+
+/* ========================================================
+   SORT DAYS LEFT
+   ======================================================== */
+
+
+function toggleDaysSort() {
+
+    sortAscending = !sortAscending;
+
+    document.getElementById("sortIndicator")
+        .textContent = sortAscending ? "▲" : "▼";
+
+    renderTable();
+
+}
+
+
+/* ========================================================
+   CREATE TABLE CELL
+   ======================================================== */
+
+
+function textCell(row, value) {
+
+    const cell = document.createElement("td");
+
+    cell.textContent = value ?? "-";
+
+    row.appendChild(cell);
+
+    return cell;
+
+}
+
+
+/* ========================================================
+   LOAD CERTIFICATES
+   ======================================================== */
+
+
+async function loadCertificates() {
+
+    try {
+
+        const response = await fetch(
+            "/api/certificates"
+        );
+
+        if (!response.ok) {
+
+            throw new Error(
+                "Unable to load certificates"
+            );
+
+        }
+
+        certificates = await response.json();
+
+        updateCards();
+
+        renderTable();
+
+        document.getElementById("lastUpdated")
+            .textContent =
+                "Data loaded: " +
+                new Date().toLocaleString();
+
+    } catch (error) {
+
+        document.getElementById("lastUpdated")
+            .textContent = error.message;
+
+    }
+
+}
+
+
+/* ========================================================
+   SUMMARY CARDS
+   ======================================================== */
+
+
+function updateCards() {
+
+    const clusters = new Set(
+        certificates.map(
+            c => c.cluster_name
+        )
+    );
+
+    document.getElementById("totalClusters")
+        .textContent = clusters.size;
+
+    document.getElementById("totalEndpoints")
+        .textContent = certificates.length;
+
+    document.getElementById("healthy")
+        .textContent = certificates.filter(
+            c => c.status === "Healthy"
+        ).length;
+
+    document.getElementById("expiring30")
+        .textContent = certificates.filter(
+            c =>
+                c.days_left !== null &&
+                c.days_left >= 0 &&
+                c.days_left <= 30
+        ).length;
+
+    document.getElementById("expiring15")
+        .textContent = certificates.filter(
+            c =>
+                c.days_left !== null &&
+                c.days_left >= 0 &&
+                c.days_left <= 15
+        ).length;
+
+    document.getElementById("expired")
+        .textContent = certificates.filter(
+            c => c.status === "Expired"
+        ).length;
+
+}
+
+
+/* ========================================================
+   CERTIFICATE TABLE
+   ======================================================== */
+
+
+function renderTable() {
+
+    const tbody = document.getElementById(
+        "certificateTable"
+    );
+
+    tbody.replaceChildren();
+
+    const search = document.getElementById("search")
+        .value.toLowerCase();
+
+    const status = document.getElementById(
+        "statusFilter"
+    ).value;
+
+    let filtered = certificates.filter(c => {
+
+        const matchesType =
+            showingAllTypes ||
+            c.certificate_type === currentType;
+
+        const matchesSearch =
+            c.cluster_name.toLowerCase()
+                .includes(search);
+
+        const matchesStatus =
+            !status ||
+            c.status === status;
+
+        let matchesCard = true;
+
+        if (selectedCardFilter === "Healthy") {
+
+            matchesCard =
+                c.status === "Healthy";
+
+        }
+
+        if (selectedCardFilter === "Expired") {
+
+            matchesCard =
+                c.status === "Expired";
+
+        }
+
+        if (selectedCardFilter === "expiring30") {
+
+            matchesCard =
+                c.days_left !== null &&
+                c.days_left >= 0 &&
+                c.days_left <= 30;
+
+        }
+
+        if (selectedCardFilter === "expiring15") {
+
+            matchesCard =
+                c.days_left !== null &&
+                c.days_left >= 0 &&
+                c.days_left <= 15;
+
+        }
+
+        return (
+            matchesType &&
+            matchesSearch &&
+            matchesStatus &&
+            matchesCard
+        );
+
+    });
+
+
+    /* SORT DAYS LEFT */
+
+    filtered.sort((a, b) => {
+
+        const aUnknown = a.days_left === null;
+        const bUnknown = b.days_left === null;
+
+        if (aUnknown && bUnknown) {
+            return 0;
+        }
+
+        if (aUnknown) {
+            return 1;
+        }
+
+        if (bUnknown) {
+            return -1;
+        }
+
+        return sortAscending
+            ? a.days_left - b.days_left
+            : b.days_left - a.days_left;
+
+    });
+
+
+    /* FILTER INFORMATION */
+
+    const filterInfo = document.getElementById(
+        "filterInfo"
+    );
+
+    const filterText = document.getElementById(
+        "filterText"
+    );
+
+    if (showingAllTypes) {
+
+        filterInfo.classList.remove("hidden");
+
+        let label = "All Endpoints";
+
+        if (selectedCardFilter === "Healthy") {
+            label = "Healthy Certificates";
+        }
+
+        if (selectedCardFilter === "Expired") {
+            label = "Expired Certificates";
+        }
+
+        if (selectedCardFilter === "expiring30") {
+            label = "Certificates Expiring Within 30 Days";
+        }
+
+        if (selectedCardFilter === "expiring15") {
+            label = "Certificates Expiring Within 15 Days";
+        }
+
+        filterText.textContent =
+            label +
+            " | API + Console | " +
+            filtered.length +
+            " matching endpoints";
+
+    } else {
+
+        filterInfo.classList.add("hidden");
+
+    }
+
+
+    /* DISPLAY ROWS */
+
+    filtered.forEach(c => {
+
+        const row = document.createElement("tr");
+
+        textCell(
+            row,
+            c.cluster_name
+        );
+
+        const urlCell = textCell(
+            row,
+            c.url
+        );
+
+        urlCell.className = "url";
+
+        textCell(
+            row,
+            c.expire_year
+        );
+
+        textCell(
+            row,
+            c.expire_month
+        );
+
+        textCell(
+            row,
+            c.expire_date
+        );
+
+        textCell(
+            row,
+            c.days_left
+        );
+
+        const statusCell = document.createElement(
+            "td"
+        );
+
+        const badge = document.createElement(
+            "span"
+        );
+
+        badge.className =
+            "badge " +
+            c.status.replaceAll(" ", "");
+
+        badge.textContent = c.status;
+
+        statusCell.appendChild(badge);
+
+        row.appendChild(statusCell);
+
+        textCell(
+            row,
+            c.last_checked
+        );
+
+        if (c.error) {
+            row.title = c.error;
+        }
+
+        tbody.appendChild(row);
+
+    });
+
+
+    /* EMPTY RESULT */
+
+    if (filtered.length === 0) {
+
+        const row = document.createElement("tr");
+
+        const cell = document.createElement("td");
+
+        cell.colSpan = 8;
+
+        cell.textContent =
+            "No matching certificates found.";
+
+        row.appendChild(cell);
+
+        tbody.appendChild(row);
+
+    }
+
+}
+
+
+/* ========================================================
+   LIVE REFRESH PROGRESS
+   ======================================================== */
+
+
+async function refreshData() {
+
+    const button = document.getElementById(
+        "refreshButton"
+    );
+
+    button.disabled = true;
+
+    button.textContent =
+        "Checking certificates...";
+
+    document.getElementById("refreshProgress")
+        .classList.remove("hidden");
+
+    document.getElementById("progressFill")
+        .style.width = "0%";
+
+    document.getElementById("progressText")
+        .textContent =
+            "Preparing certificate checks...";
+
+    try {
+
+        const response = await fetch(
+            "/api/certificates/refresh",
+            {
+                method: "POST"
+            }
+        );
+
+        if (!response.ok && response.status !== 409) {
+
+            throw new Error(
+                "Unable to start certificate refresh"
+            );
+
+        }
+
+        await monitorRefreshProgress();
+
+    } catch (error) {
+
+        document.getElementById("progressText")
+            .textContent = error.message;
+
+    } finally {
+
+        button.disabled = false;
+
+        button.textContent =
+            "⟳ Refresh Live Data";
+
+    }
+
+}
+
+
+/* ========================================================
+   POLL REFRESH STATUS
+   ======================================================== */
+
+
+async function monitorRefreshProgress() {
+
+    if (refreshPolling) {
+        return;
+    }
+
+    refreshPolling = true;
+
+    try {
+
+        while (true) {
+
+            const response = await fetch(
+                "/api/certificates/refresh/status"
+            );
+
+            if (!response.ok) {
+
+                throw new Error(
+                    "Unable to read refresh progress"
+                );
+
             }
 
-            selected = st.selectbox(
-                "Select endpoint to delete",
-                list(options.keys())
-            )
+            const state = await response.json();
 
-            confirm = st.checkbox(
-                "I confirm that I want "
-                "to delete this endpoint."
-            )
+            const percentage = state.percentage;
 
-            if st.button(
-                "Delete Selected Endpoint"
-            ):
+            document.getElementById("progressFill")
+                .style.width =
+                    percentage + "%";
 
-                if not confirm:
+            document.getElementById("progressText")
+                .textContent =
+                    "Checking certificates: " +
+                    state.completed +
+                    " / " +
+                    state.total +
+                    " (" +
+                    percentage +
+                    "%)";
 
-                    st.warning(
-                        "Please confirm deletion."
-                    )
+            document.getElementById("currentEndpoint")
+                .textContent =
+                    state.current || "";
 
-                else:
+            /* UPDATE DASHBOARD DURING REFRESH */
 
-                    delete_cluster(
-                        options[selected]
-                    )
+            await loadCertificates();
 
-                    st.success(
-                        "Endpoint deleted."
-                    )
+            if (!state.running) {
 
-                    st.rerun()
+                if (state.error) {
+
+                    throw new Error(
+                        state.error
+                    );
+
+                }
+
+                document.getElementById("progressText")
+                    .textContent =
+                        "Completed: " +
+                        state.completed +
+                        " / " +
+                        state.total +
+                        " endpoints checked";
+
+                document.getElementById("progressFill")
+                    .style.width = "100%";
+
+                document.getElementById("currentEndpoint")
+                    .textContent =
+                        "Certificate refresh completed successfully.";
+
+                break;
+
+            }
+
+            await new Promise(
+                resolve => setTimeout(resolve, 1000)
+            );
+
+        }
+
+    } finally {
+
+        refreshPolling = false;
+
+    }
+
+}
 
 
-# =========================================================
-# DOWNLOAD REPORTS
-# =========================================================
+/* ========================================================
+   SAVE CLUSTER
+   ======================================================== */
 
-elif page == "Download Reports":
 
-    st.title(
-        "📥 Download Certificate Reports"
+async function saveCluster() {
+
+    const data = {
+
+        cluster_name:
+            document.getElementById("clusterName").value,
+
+        certificate_type:
+            document.getElementById("certificateType").value,
+
+        endpoint_url:
+            document.getElementById("endpointURL").value
+
+    };
+
+    try {
+
+        const response = await fetch(
+            "/api/clusters",
+            {
+                method: "POST",
+
+                headers: {
+                    "Content-Type": "application/json"
+                },
+
+                body: JSON.stringify(data)
+            }
+        );
+
+        const result = await response.json();
+
+        document.getElementById("saveMessage")
+            .textContent =
+                result.message || result.error;
+
+        if (response.ok) {
+
+            document.getElementById("clusterName")
+                .value = "";
+
+            document.getElementById("endpointURL")
+                .value = "";
+
+            await loadClusters();
+
+            await loadCertificates();
+
+        }
+
+    } catch (error) {
+
+        document.getElementById("saveMessage")
+            .textContent = error.message;
+
+    }
+
+}
+
+
+/* ========================================================
+   LOAD CLUSTERS
+   ======================================================== */
+
+
+async function loadClusters() {
+
+    const response = await fetch(
+        "/api/clusters"
+    );
+
+    if (!response.ok) {
+        return;
+    }
+
+    const clusters = await response.json();
+
+    const tbody = document.getElementById(
+        "clustersTable"
+    );
+
+    tbody.replaceChildren();
+
+    clusters.forEach(c => {
+
+        const row = document.createElement("tr");
+
+        textCell(
+            row,
+            c.cluster_name
+        );
+
+        textCell(
+            row,
+            c.certificate_type
+        );
+
+        textCell(
+            row,
+            c.endpoint_url
+        );
+
+        const actionCell = document.createElement(
+            "td"
+        );
+
+        const button = document.createElement(
+            "button"
+        );
+
+        button.className = "danger";
+
+        button.textContent = "Delete";
+
+        button.addEventListener(
+            "click",
+            () => deleteCluster(c.id)
+        );
+
+        actionCell.appendChild(button);
+
+        row.appendChild(actionCell);
+
+        tbody.appendChild(row);
+
+    });
+
+}
+
+
+/* ========================================================
+   DELETE CLUSTER
+   ======================================================== */
+
+
+async function deleteCluster(id) {
+
+    if (!confirm(
+        "Are you sure you want to delete this endpoint?"
+    )) {
+        return;
+    }
+
+    const response = await fetch(
+        "/api/clusters/" + id,
+        {
+            method: "DELETE"
+        }
+    );
+
+    if (response.ok) {
+
+        await loadClusters();
+
+        await loadCertificates();
+
+    } else {
+
+        alert(
+            "Unable to delete endpoint"
+        );
+
+    }
+
+}
+
+
+/* ========================================================
+   EXCEL UPLOAD
+   ======================================================== */
+
+
+async function uploadExcel() {
+
+    const input = document.getElementById(
+        "excelFile"
+    );
+
+    if (!input.files.length) {
+
+        alert(
+            "Select an Excel file first"
+        );
+
+        return;
+
+    }
+
+    const form = new FormData();
+
+    form.append(
+        "file",
+        input.files[0]
+    );
+
+    try {
+
+        const response = await fetch(
+            "/api/clusters/import",
+            {
+                method: "POST",
+                body: form
+            }
+        );
+
+        const result = await response.json();
+
+        const message = document.getElementById(
+            "uploadMessage"
+        );
+
+        if (!response.ok) {
+
+            message.textContent =
+                result.error;
+
+            return;
+
+        }
+
+        message.textContent =
+            "Saved " +
+            result.saved +
+            " endpoints." +
+            (
+                result.errors.length
+                    ? "\\nErrors:\\n" +
+                      result.errors.join("\\n")
+                    : ""
+            );
+
+        await loadClusters();
+
+        await loadCertificates();
+
+    } catch (error) {
+
+        document.getElementById("uploadMessage")
+            .textContent = error.message;
+
+    }
+
+}
+
+
+/* ========================================================
+   INITIAL LOAD
+   ======================================================== */
+
+
+loadCertificates();
+
+
+/* ========================================================
+   AUTOMATIC DASHBOARD UPDATE
+   ======================================================== */
+
+
+setInterval(
+    loadCertificates,
+    300000
+);
+
+
+/* ========================================================
+   RESUME EXISTING REFRESH PROGRESS
+   ======================================================== */
+
+
+async function resumeRefresh() {
+
+    try {
+
+        const response = await fetch(
+            "/api/certificates/refresh/status"
+        );
+
+        if (!response.ok) {
+            return;
+        }
+
+        const state = await response.json();
+
+        if (state.running) {
+
+            document.getElementById("refreshProgress")
+                .classList.remove("hidden");
+
+            const button = document.getElementById(
+                "refreshButton"
+            );
+
+            button.disabled = true;
+
+            button.textContent =
+                "Checking certificates...";
+
+            try {
+
+                await monitorRefreshProgress();
+
+            } finally {
+
+                button.disabled = false;
+
+                button.textContent =
+                    "⟳ Refresh Live Data";
+
+            }
+
+        }
+
+    } catch (error) {
+
+        console.error(error);
+
+    }
+
+}
+
+
+resumeRefresh();
+
+</script>
+
+</body>
+</html>
+"""
+
+
+# ============================================================
+# HOME PAGE
+# ============================================================
+
+
+@app.route("/")
+@require_auth
+def home():
+
+    return render_template_string(
+        HTML
     )
 
-    df = prepare_dashboard_data()
 
-    if df.empty:
-
-        st.warning(
-            "No certificate data available."
-        )
-
-    else:
-
-        report = create_excel_report(df)
-
-        st.download_button(
-            label=(
-                "Download Excel Certificate Report"
-            ),
-            data=report,
-            file_name=(
-                "VCC_Certificate_Report_"
-                + datetime.now(
-                    timezone.utc
-                ).strftime("%Y%m%d")
-                + ".xlsx"
-            ),
-            mime=(
-                "application/vnd.openxmlformats-officedocument."
-                "spreadsheetml.sheet"
-            )
-        )
-
-        st.success(
-            "Report is ready for download."
-        )
+# ============================================================
+# HEALTH CHECK
+# ============================================================
 
 
-# =========================================================
-# SETTINGS
-# =========================================================
+@app.route("/api/health")
+def health():
 
-elif page == "Settings":
-
-    st.title("⚙️ Settings")
-
-    st.subheader(
-        "Monitoring Configuration"
-    )
-
-    st.write(
-        f"Certificate check interval: "
-        f"{CHECK_INTERVAL_HOURS} hours"
-    )
-
-    st.write(
-        "Dashboard refresh interval: 5 minutes"
-    )
-
-    thresholds = pd.DataFrame({
-        "Days Left": [
-            "More than 90",
-            "61–90",
-            "31–60",
-            "16–30",
-            "1–15",
-            "0",
-            "Less than 0"
-        ],
-        "Status": [
-            "Healthy",
-            "Attention",
-            "Warning",
-            "Critical",
-            "Urgent",
-            "Expires Today",
-            "Expired"
-        ]
+    return jsonify({
+        "status": "running",
+        "application": "VCC Certificate Expire"
     })
 
-    st.dataframe(
-        thresholds,
-        use_container_width=True,
-        hide_index=True
+
+# ============================================================
+# APPLICATION START
+# ============================================================
+
+
+if __name__ == "__main__":
+
+    monitor = threading.Thread(
+        target=background_monitor,
+        daemon=True
     )
 
-    st.info(
-        "This application checks certificates "
-        "while the dashboard is open. "
-        "For unattended monitoring in OpenShift, "
-        "use a scheduled CronJob."
-    )
+    monitor.start()
 
-    st.warning(
-        "Before exposing this application through "
-        "an OpenShift Route, configure approved "
-        "authentication and restrict access "
-        "to authorized users."
+    app.run(
+        host="127.0.0.1",
+        port=5000,
+        debug=False,
+        threaded=True
     )
