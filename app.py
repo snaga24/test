@@ -1,101 +1,1209 @@
+
 import os
-import io
 import hmac
 from functools import wraps
-from urllib.request import Request, urlopen
+from io import BytesIO
 
 import pandas as pd
-from flask import Flask, jsonify, render_template_string, Response, request
+from flask import (
+    Flask,
+    jsonify,
+    render_template_string,
+    Response,
+    request,
+    send_file
+)
 
 app = Flask(__name__)
-GITHUB_EXCEL_URL = os.environ.get("GITHUB_EXCEL_URL", "").strip()
-GITHUB_TOKEN = os.environ.get("GITHUB_TOKEN", "").strip()  # optional for private GitHub repo
+
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+EXCEL_FILE = os.path.join(BASE_DIR, "clusters.xlsx")
+
 APP_USER = os.environ.get("VCC_USER", "").strip()
 APP_PASSWORD = os.environ.get("VCC_PASSWORD", "").strip()
 
+REQUIRED_COLUMNS = [
+    "Cluster Name",
+    "URL",
+    "Expire Year",
+    "Expire Month",
+    "Expire Date",
+    "Days Left",
+    "Status",
+    "Last Checked UTC"
+]
+
+
+# =========================================================
+# AUTHENTICATION
+# =========================================================
 
 def require_auth(function):
     @wraps(function)
     def decorated(*args, **kwargs):
+
         if APP_USER and APP_PASSWORD:
             auth = request.authorization
-            valid = (auth is not None and
-                     hmac.compare_digest(auth.username or "", APP_USER) and
-                     hmac.compare_digest(auth.password or "", APP_PASSWORD))
+
+            valid = (
+                auth is not None
+                and hmac.compare_digest(
+                    auth.username or "", APP_USER
+                )
+                and hmac.compare_digest(
+                    auth.password or "", APP_PASSWORD
+                )
+            )
+
             if not valid:
-                return Response("Authentication required", 401,
-                    {"WWW-Authenticate": 'Basic realm="VCC Certificate Expire"'})
+                return Response(
+                    "Authentication required",
+                    401,
+                    {
+                        "WWW-Authenticate":
+                        'Basic realm="VCC Certificate Monitoring"'
+                    }
+                )
+
         return function(*args, **kwargs)
+
     return decorated
 
 
+# =========================================================
+# READ EXCEL FROM LOCAL FILE
+# =========================================================
+
 def read_excel_from_github():
-    if not GITHUB_EXCEL_URL:
-        raise RuntimeError("Set GITHUB_EXCEL_URL to the raw GitHub URL of clusters.xlsx")
-    headers = {"User-Agent": "VCC-Certificate-Dashboard"}
-    if GITHUB_TOKEN:
-        headers["Authorization"] = f"Bearer {GITHUB_TOKEN}"
-    req = Request(GITHUB_EXCEL_URL, headers=headers)
-    with urlopen(req, timeout=20) as response:
-        workbook_bytes = response.read()
-    df = pd.read_excel(io.BytesIO(workbook_bytes), engine="openpyxl")
-    df.columns = [str(column).strip() for column in df.columns]
-    required = ["Cluster Name", "URL", "Expire Year", "Expire Month", "Expire Date",
-                "Days Left", "Status", "Last Checked UTC"]
-    missing = [column for column in required if column not in df.columns]
+
+    if not os.path.isfile(EXCEL_FILE):
+        raise FileNotFoundError(
+            f"Excel file not found: {EXCEL_FILE}"
+        )
+
+    df = pd.read_excel(
+        EXCEL_FILE,
+        engine="openpyxl"
+    )
+
+    df.columns = [
+        str(column).strip()
+        for column in df.columns
+    ]
+
+    missing = [
+        column
+        for column in REQUIRED_COLUMNS
+        if column not in df.columns
+    ]
+
     if missing:
-        raise ValueError("Excel is missing columns: " + ", ".join(missing))
+        raise ValueError(
+            "Excel is missing columns: "
+            + ", ".join(missing)
+        )
+
     return df
 
 
+# =========================================================
+# CLEAN EXCEL VALUES
+# =========================================================
+
 def clean(value):
+
     if pd.isna(value):
         return None
+
     if hasattr(value, "isoformat"):
         return value.isoformat()
+
+    if hasattr(value, "item"):
+        value = value.item()
+
     if isinstance(value, float) and value.is_integer():
         return int(value)
-    return str(value).strip() if not isinstance(value, (int, float)) else value
 
-HTML = '\n<!DOCTYPE html>\n<html lang="en">\n\n<head>\n\n<meta charset="UTF-8">\n\n<meta name="viewport"\ncontent="width=device-width, initial-scale=1.0">\n\n<title>VCC Certificate Expire</title>\n\n<style>\n\n* {\n    box-sizing: border-box;\n}\n\nbody {\n    margin: 0;\n    background: #080f1d;\n    color: #e5edf8;\n    font-family: Arial, Helvetica, sans-serif;\n}\n\n.sidebar {\n    width: 255px;\n    height: 100vh;\n    position: fixed;\n    background: #070e1b;\n    padding: 28px 12px;\n    border-right: 1px solid #182b44;\n}\n\n.logo {\n    font-size: 29px;\n    font-weight: bold;\n    padding: 8px 16px;\n}\n\n.subtitle {\n    font-size: 14px;\n    color: #aab9cc;\n    padding-left: 16px;\n    margin-bottom: 42px;\n}\n\n.nav {\n    display: block;\n    width: 100%;\n    padding: 16px;\n    margin-bottom: 12px;\n    background: transparent;\n    color: #e5edf8;\n    border: 0;\n    border-radius: 9px;\n    text-align: left;\n    font-size: 17px;\n    cursor: pointer;\n}\n\n.nav:hover {\n    background: #142b49;\n}\n\n.nav.active {\n    background: #0754c8;\n    color: white;\n}\n\n.main {\n    margin-left: 0;\n    padding: 25px 30px;\n}\n\n.header {\n    display: flex;\n    justify-content: space-between;\n    align-items: center;\n    gap: 20px;\n    flex-wrap: wrap;\n}\n\nh1 {\n    font-size: 36px;\n    margin: 0 0 7px;\n}\n\n.description {\n    color: #aab9cc;\n    font-size: 18px;\n}\n\nbutton {\n    cursor: pointer;\n}\n\nbutton:disabled {\n    opacity: 0.6;\n    cursor: not-allowed;\n}\n\n.primary {\n    background: #0759db;\n    border: none;\n    color: white;\n    padding: 14px 22px;\n    border-radius: 9px;\n    font-size: 15px;\n    font-weight: bold;\n}\n\n.primary:hover {\n    background: #146bec;\n}\n\n.cards {\n    display: grid;\n    grid-template-columns: repeat(6, minmax(0, 1fr));\n    gap: 14px;\n    margin-top: 35px;\n}\n\n.card {\n    background: #101e31;\n    border: 1px solid #304963;\n    border-radius: 11px;\n    padding: 20px;\n    cursor: pointer;\n    transition: transform 0.2s, border-color 0.2s;\n    text-align: left;\n    color: inherit;\n    font-family: inherit;\n    width: 100%;\n}\n\n.card:hover {\n    transform: translateY(-3px);\n    border-color: #3287ff;\n}\n\n.card.selected {\n    border: 2px solid #3287ff;\n    background: #152b48;\n}\n\n.card-label {\n    color: #b8c8d9;\n    font-size: 14px;\n    margin-bottom: 14px;\n}\n\n.card-value {\n    font-size: 34px;\n    font-weight: bold;\n}\n\n.panel {\n    background: #101e31;\n    border: 1px solid #304963;\n    border-radius: 12px;\n    padding: 22px;\n    margin-top: 30px;\n}\n\n.panel h2 {\n    margin-top: 0;\n    font-size: 26px;\n}\n\n.tabs {\n    display: flex;\n    gap: 30px;\n    border-bottom: 1px solid #304963;\n    margin-bottom: 22px;\n}\n\n.tab {\n    background: none;\n    border: none;\n    color: #b8c8d9;\n    padding: 14px 5px;\n    font-size: 17px;\n}\n\n.tab.active {\n    color: #59a3ff;\n    border-bottom: 4px solid #3287ff;\n    font-weight: bold;\n}\n\n.toolbar {\n    display: flex;\n    gap: 12px;\n    margin-bottom: 20px;\n    flex-wrap: wrap;\n    align-items: center;\n}\n\ninput, select {\n    background: #0b1829;\n    border: 1px solid #38516d;\n    color: #e5edf8;\n    padding: 13px;\n    border-radius: 8px;\n    font-size: 14px;\n}\n\ninput:focus, select:focus, button:focus-visible {\n    outline: 2px solid #3287ff;\n    outline-offset: 2px;\n}\n\n.search {\n    width: 350px;\n    max-width: 100%;\n}\n\n.table-wrap {\n    overflow-x: auto;\n}\n\ntable {\n    width: 100%;\n    border-collapse: collapse;\n    min-width: 1050px;\n}\n\nth {\n    background: #192c43;\n    text-align: left;\n    padding: 15px 12px;\n    white-space: nowrap;\n    font-size: 13px;\n}\n\ntd {\n    padding: 15px 12px;\n    border-bottom: 1px solid #2b4058;\n    font-size: 13px;\n}\n\ntr:hover td {\n    background: #15283e;\n}\n\n.url {\n    color: #62adff;\n    overflow-wrap: anywhere;\n}\n\n.badge {\n    display: inline-block;\n    padding: 7px 12px;\n    border-radius: 8px;\n    font-weight: bold;\n    white-space: nowrap;\n}\n\n.Healthy {\n    background: #104e2b;\n    color: #85f3a8;\n}\n\n.Attention {\n    background: #163e66;\n    color: #8fc9ff;\n}\n\n.Warning {\n    background: #645115;\n    color: #ffe082;\n}\n\n.Critical {\n    background: #663c0b;\n    color: #ffbb65;\n}\n\n.Urgent, .Expired, .ExpiresToday {\n    background: #672027;\n    color: #ff9999;\n}\n\n.Unknown {\n    background: #374151;\n    color: #d1d5db;\n}\n\n.hidden {\n    display: none !important;\n}\n\n.form-grid {\n    display: grid;\n    grid-template-columns: repeat(3, minmax(0, 1fr));\n    gap: 15px;\n    margin-bottom: 20px;\n}\n\n.form-grid input,\n.form-grid select {\n    width: 100%;\n}\n\nlabel {\n    display: block;\n    color: #b8c8d9;\n    margin-bottom: 8px;\n}\n\n.secondary {\n    background: #223b56;\n    color: white;\n    border: 1px solid #45617d;\n    padding: 11px 15px;\n    border-radius: 7px;\n}\n\n.danger {\n    background: #74252d;\n    color: white;\n    border: none;\n    padding: 9px 13px;\n    border-radius: 7px;\n}\n\n.message {\n    margin-top: 15px;\n    color: #85f3a8;\n    white-space: pre-wrap;\n}\n\n.muted {\n    color: #aab9cc;\n    margin-top: 18px;\n    font-size: 13px;\n}\n\n/* ========================================================\n   REFRESH PROGRESS BAR\n   ======================================================== */\n\n.progress-container {\n    margin-top: 22px;\n    padding: 18px;\n    background: #101e31;\n    border: 1px solid #304963;\n    border-radius: 10px;\n}\n\n.progress-text {\n    margin-bottom: 12px;\n    color: #dce9fa;\n    font-size: 15px;\n    font-weight: bold;\n}\n\n.progress-track {\n    width: 100%;\n    height: 16px;\n    background: #253a55;\n    border-radius: 10px;\n    overflow: hidden;\n}\n\n.progress-fill {\n    height: 100%;\n    width: 0%;\n    background: #3287ff;\n    transition: width 0.3s;\n}\n\n.progress-detail {\n    margin-top: 12px;\n    color: #aab9cc;\n    font-size: 13px;\n}\n\n/* ========================================================\n   SORTING\n   ======================================================== */\n\n.sortable {\n    cursor: pointer;\n    user-select: none;\n}\n\n.sortable:hover {\n    color: #59a3ff;\n}\n\n.sort-indicator {\n    color: #59a3ff;\n    margin-left: 5px;\n}\n\n/* ========================================================\n   FILTER INFORMATION\n   ======================================================== */\n\n.filter-info {\n    color: #8fc9ff;\n    margin-bottom: 14px;\n    font-size: 13px;\n}\n\n.clear-filter {\n    background: transparent;\n    border: 1px solid #45617d;\n    color: #8fc9ff;\n    padding: 6px 10px;\n    border-radius: 6px;\n    margin-left: 10px;\n}\n\n/* ========================================================\n   RESPONSIVE\n   ======================================================== */\n\n@media (max-width: 1100px) {\n\n    .cards {\n        grid-template-columns: repeat(3, 1fr);\n    }\n\n    .form-grid {\n        grid-template-columns: 1fr;\n    }\n}\n\n@media (max-width: 700px) {\n\n    .sidebar {\n        width: 100%;\n        height: auto;\n        position: relative;\n        padding: 15px;\n    }\n\n    .subtitle {\n        margin-bottom: 15px;\n    }\n\n    .main {\n        margin-left: 0;\n        padding: 20px 15px;\n    }\n\n    .cards {\n        grid-template-columns: repeat(2, 1fr);\n    }\n\n    h1 {\n        font-size: 27px;\n    }\n}\n\n</style>\n\n</head>\n\n<body>\n\n<main class="main">\n\n<!-- =====================================================\n     HOME PAGE\n     ===================================================== -->\n\n<section id="homePage">\n\n    <div class="header">\n\n        <div>\n\n            <h1>VCC Certificate Expire</h1>\n\n            <div class="description">\n                Volvo Cars | OpenShift Certificate Monitoring\n            </div>\n\n        </div>\n</div>\n\n    <!-- SUMMARY CARDS -->\n\n    <div class="cards">\n\n        <button class="card"\n            data-filter="all"\n            onclick="selectCard(\'all\', this)">\n\n            <div class="card-label">\n                Total Clusters\n            </div>\n\n            <div class="card-value"\n                id="totalClusters">0</div>\n\n        </button>\n\n\n        <button class="card"\n            data-filter="all"\n            onclick="selectCard(\'all\', this)">\n\n            <div class="card-label">\n                Total Endpoints\n            </div>\n\n            <div class="card-value"\n                id="totalEndpoints">0</div>\n\n        </button>\n\n\n        <button class="card"\n            data-filter="Healthy"\n            onclick="selectCard(\'Healthy\', this)">\n\n            <div class="card-label">\n                Healthy\n            </div>\n\n            <div class="card-value"\n                id="healthy">0</div>\n\n        </button>\n\n\n        <button class="card"\n            data-filter="expiring30"\n            onclick="selectCard(\'expiring30\', this)">\n\n            <div class="card-label">\n                Expiring ≤30 Days\n            </div>\n\n            <div class="card-value"\n                id="expiring30">0</div>\n\n        </button>\n\n\n        <button class="card"\n            data-filter="expiring15"\n            onclick="selectCard(\'expiring15\', this)">\n\n            <div class="card-label">\n                Expiring ≤15 Days\n            </div>\n\n            <div class="card-value"\n                id="expiring15">0</div>\n\n        </button>\n\n\n        <button class="card"\n            data-filter="Expired"\n            onclick="selectCard(\'Expired\', this)">\n\n            <div class="card-label">\n                Expired\n            </div>\n\n            <div class="card-value"\n                id="expired">0</div>\n\n        </button>\n\n    </div>\n\n\n    <!-- CERTIFICATE TABLE -->\n\n    <div class="panel">\n\n        <h2>Certificate Monitoring</h2>\n\n        <div class="tabs">\n\n            <button\n                class="tab active"\n                id="apiTab"\n                onclick="changeTab(\'API\')">\n\n                API Certificates\n\n            </button>\n\n            <button\n                class="tab"\n                id="consoleTab"\n                onclick="changeTab(\'Console\')">\n\n                Console Certificates\n\n            </button>\n\n        </div>\n\n\n        <div class="toolbar">\n\n            <input\n                class="search"\n                id="search"\n                placeholder="⌕ Search clusters"\n                oninput="renderTable()"\n            >\n\n            <select\n                id="statusFilter"\n                onchange="renderTable()">\n\n                <option value="">All Statuses</option>\n                <option>Healthy</option>\n                <option>Attention</option>\n                <option>Warning</option>\n                <option>Critical</option>\n                <option>Urgent</option>\n                <option>Expires Today</option>\n                <option>Expired</option>\n                <option>Unknown</option>\n\n            </select>\n\n            <button\n                class="secondary"\n                onclick="window.location.href=\'/api/certificates/export\'">\n\n                Download Excel\n\n            </button>\n\n        </div>\n\n\n        <div\n            id="filterInfo"\n            class="filter-info hidden">\n\n            <span id="filterText"></span>\n\n            <button\n                class="clear-filter"\n                onclick="clearCardFilter()">\n\n                Clear Filter\n\n            </button>\n\n        </div>\n\n\n        <div class="table-wrap">\n\n            <table>\n\n                <thead>\n\n                    <tr>\n\n                        <th>Cluster Name</th>\n\n                        <th>URL</th>\n\n                        <th>Expire Year</th>\n\n                        <th>Expire Month</th>\n\n                        <th>Expire Date</th>\n\n                        <th\n                            class="sortable"\n                            id="daysSortHeader"\n                            onclick="toggleDaysSort()"\n                            title="Click to change sorting order">\n\n                            Days Left\n\n                            <span\n                                class="sort-indicator"\n                                id="sortIndicator">▲</span>\n\n                        </th>\n\n                        <th>Status</th>\n\n                        <th>Last Checked UTC</th>\n\n                    </tr>\n\n                </thead>\n\n                <tbody id="certificateTable"></tbody>\n\n            </table>\n\n        </div>\n\n        <div\n            class="muted"\n            id="lastUpdated">\n\n            Showing saved certificate data from the local database. Automatic checks are disabled.\n\n        </div>\n\n    </div>\n\n</section>\n\n</main>\n\n\n<!-- =====================================================\n     JAVASCRIPT\n     ===================================================== -->\n\n<script>\n\nlet certificates = [];\n\nlet currentType = "API";\n\nlet selectedCardFilter = "all";\n\nlet sortAscending = true;\n\nlet showingAllTypes = false;\n\n\n\n/* ========================================================\n   CERTIFICATE TABS\n   ======================================================== */\n\n\nfunction changeTab(type) {\n\n    currentType = type;\n\n    showingAllTypes = false;\n\n    selectedCardFilter = "all";\n\n    document.querySelectorAll(".card")\n        .forEach(card => {\n\n            card.classList.remove("selected");\n\n        });\n\n    document.getElementById("apiTab")\n        .classList.toggle(\n            "active",\n            type === "API"\n        );\n\n    document.getElementById("consoleTab")\n        .classList.toggle(\n            "active",\n            type === "Console"\n        );\n\n    renderTable();\n\n}\n\n\n/* ========================================================\n   CLICKABLE SUMMARY CARDS\n   ======================================================== */\n\n\nfunction selectCard(filter, element) {\n\n    selectedCardFilter = filter;\n\n    showingAllTypes = true;\n\n    document.querySelectorAll(".card")\n        .forEach(card => {\n\n            card.classList.remove("selected");\n\n        });\n\n    element.classList.add("selected");\n\n    document.getElementById("search").value = "";\n\n    document.getElementById("statusFilter").value = "";\n\n    renderTable();\n\n    document.querySelector(".panel")\n        .scrollIntoView({\n            behavior: "smooth",\n            block: "start"\n        });\n\n}\n\n\nfunction clearCardFilter() {\n\n    selectedCardFilter = "all";\n\n    showingAllTypes = false;\n\n    document.querySelectorAll(".card")\n        .forEach(card => {\n\n            card.classList.remove("selected");\n\n        });\n\n    document.getElementById("search").value = "";\n\n    document.getElementById("statusFilter").value = "";\n\n    renderTable();\n\n}\n\n\n/* ========================================================\n   SORT DAYS LEFT\n   ======================================================== */\n\n\nfunction toggleDaysSort() {\n\n    sortAscending = !sortAscending;\n\n    document.getElementById("sortIndicator")\n        .textContent = sortAscending ? "▲" : "▼";\n\n    renderTable();\n\n}\n\n\n/* ========================================================\n   CREATE TABLE CELL\n   ======================================================== */\n\n\nfunction textCell(row, value) {\n\n    const cell = document.createElement("td");\n\n    cell.textContent = value ?? "-";\n\n    row.appendChild(cell);\n\n    return cell;\n\n}\n\n\n/* ========================================================\n   LOAD CERTIFICATES\n   ======================================================== */\n\n\nasync function loadCertificates() {\n\n    try {\n\n        const response = await fetch(\n            "/api/certificates"\n        );\n\n        if (!response.ok) {\n\n            throw new Error(\n                "Unable to load certificates"\n            );\n\n        }\n\n        certificates = await response.json();\n\n        updateCards();\n\n        renderTable();\n\n        document.getElementById("lastUpdated")\n            .textContent =\n                "Data loaded: " +\n                new Date().toLocaleString();\n\n    } catch (error) {\n\n        document.getElementById("lastUpdated")\n            .textContent = error.message;\n\n    }\n\n}\n\n\n/* ========================================================\n   SUMMARY CARDS\n   ======================================================== */\n\n\nfunction updateCards() {\n\n    const clusters = new Set(\n        certificates.map(\n            c => c.cluster_name\n        )\n    );\n\n    document.getElementById("totalClusters")\n        .textContent = clusters.size;\n\n    document.getElementById("totalEndpoints")\n        .textContent = certificates.length;\n\n    document.getElementById("healthy")\n        .textContent = certificates.filter(\n            c => c.status === "Healthy"\n        ).length;\n\n    document.getElementById("expiring30")\n        .textContent = certificates.filter(\n            c =>\n                c.days_left !== null &&\n                c.days_left >= 0 &&\n                c.days_left <= 30\n        ).length;\n\n    document.getElementById("expiring15")\n        .textContent = certificates.filter(\n            c =>\n                c.days_left !== null &&\n                c.days_left >= 0 &&\n                c.days_left <= 15\n        ).length;\n\n    document.getElementById("expired")\n        .textContent = certificates.filter(\n            c => c.status === "Expired"\n        ).length;\n\n}\n\n\n/* ========================================================\n   CERTIFICATE TABLE\n   ======================================================== */\n\n\nfunction renderTable() {\n\n    const tbody = document.getElementById(\n        "certificateTable"\n    );\n\n    tbody.replaceChildren();\n\n    const search = document.getElementById("search")\n        .value.toLowerCase();\n\n    const status = document.getElementById(\n        "statusFilter"\n    ).value;\n\n    let filtered = certificates.filter(c => {\n\n        const matchesType =\n            showingAllTypes ||\n            c.certificate_type === currentType;\n\n        const matchesSearch =\n            c.cluster_name.toLowerCase()\n                .includes(search);\n\n        const matchesStatus =\n            !status ||\n            c.status === status;\n\n        let matchesCard = true;\n\n        if (selectedCardFilter === "Healthy") {\n\n            matchesCard =\n                c.status === "Healthy";\n\n        }\n\n        if (selectedCardFilter === "Expired") {\n\n            matchesCard =\n                c.status === "Expired";\n\n        }\n\n        if (selectedCardFilter === "expiring30") {\n\n            matchesCard =\n                c.days_left !== null &&\n                c.days_left >= 0 &&\n                c.days_left <= 30;\n\n        }\n\n        if (selectedCardFilter === "expiring15") {\n\n            matchesCard =\n                c.days_left !== null &&\n                c.days_left >= 0 &&\n                c.days_left <= 15;\n\n        }\n\n        return (\n            matchesType &&\n            matchesSearch &&\n            matchesStatus &&\n            matchesCard\n        );\n\n    });\n\n\n    /* SORT DAYS LEFT */\n\n    filtered.sort((a, b) => {\n\n        const aUnknown = a.days_left === null;\n        const bUnknown = b.days_left === null;\n\n        if (aUnknown && bUnknown) {\n            return 0;\n        }\n\n        if (aUnknown) {\n            return 1;\n        }\n\n        if (bUnknown) {\n            return -1;\n        }\n\n        return sortAscending\n            ? a.days_left - b.days_left\n            : b.days_left - a.days_left;\n\n    });\n\n\n    /* FILTER INFORMATION */\n\n    const filterInfo = document.getElementById(\n        "filterInfo"\n    );\n\n    const filterText = document.getElementById(\n        "filterText"\n    );\n\n    if (showingAllTypes) {\n\n        filterInfo.classList.remove("hidden");\n\n        let label = "All Endpoints";\n\n        if (selectedCardFilter === "Healthy") {\n            label = "Healthy Certificates";\n        }\n\n        if (selectedCardFilter === "Expired") {\n            label = "Expired Certificates";\n        }\n\n        if (selectedCardFilter === "expiring30") {\n            label = "Certificates Expiring Within 30 Days";\n        }\n\n        if (selectedCardFilter === "expiring15") {\n            label = "Certificates Expiring Within 15 Days";\n        }\n\n        filterText.textContent =\n            label +\n            " | API + Console | " +\n            filtered.length +\n            " matching endpoints";\n\n    } else {\n\n        filterInfo.classList.add("hidden");\n\n    }\n\n\n    /* DISPLAY ROWS */\n\n    filtered.forEach(c => {\n\n        const row = document.createElement("tr");\n\n        textCell(\n            row,\n            c.cluster_name\n        );\n\n        const urlCell = textCell(\n            row,\n            c.url\n        );\n\n        urlCell.className = "url";\n\n        textCell(\n            row,\n            c.expire_year\n        );\n\n        textCell(\n            row,\n            c.expire_month\n        );\n\n        textCell(\n            row,\n            c.expire_date\n        );\n\n        textCell(\n            row,\n            c.days_left\n        );\n\n        const statusCell = document.createElement(\n            "td"\n        );\n\n        const badge = document.createElement(\n            "span"\n        );\n\n        badge.className =\n            "badge " +\n            c.status.replaceAll(" ", "");\n\n        badge.textContent = c.status;\n\n        statusCell.appendChild(badge);\n\n        row.appendChild(statusCell);\n\n        textCell(\n            row,\n            c.last_checked\n        );\n\n        if (c.error) {\n            row.title = c.error;\n        }\n\n        tbody.appendChild(row);\n\n    });\n\n\n    /* EMPTY RESULT */\n\n    if (filtered.length === 0) {\n\n        const row = document.createElement("tr");\n\n        const cell = document.createElement("td");\n\n        cell.colSpan = 8;\n\n        cell.textContent =\n            "No matching certificates found.";\n\n        row.appendChild(cell);\n\n        tbody.appendChild(row);\n\n    }\n\n}\n\n\n/* ========================================================\n   SAVE CLUSTER\n   ======================================================== */\n\n\nasync function saveCluster() {\n\n    const data = {\n\n        cluster_name:\n            document.getElementById("clusterName").value,\n\n        certificate_type:\n            document.getElementById("certificateType").value,\n\n        endpoint_url:\n            document.getElementById("endpointURL").value\n\n    };\n\n    try {\n\n        const response = await fetch(\n            "/api/clusters",\n            {\n                method: "POST",\n\n                headers: {\n                    "Content-Type": "application/json"\n                },\n\n                body: JSON.stringify(data)\n            }\n        );\n\n        const result = await response.json();\n\n        document.getElementById("saveMessage")\n            .textContent =\n                result.message || result.error;\n\n        if (response.ok) {\n\n            document.getElementById("clusterName")\n                .value = "";\n\n            document.getElementById("endpointURL")\n                .value = "";\n\n            await loadClusters();\n\n            await loadCertificates();\n\n        }\n\n    } catch (error) {\n\n        document.getElementById("saveMessage")\n            .textContent = error.message;\n\n    }\n\n}\n\n\n/* ========================================================\n   LOAD CLUSTERS\n   ======================================================== */\n\n\nasync function loadClusters() {\n\n    const response = await fetch(\n        "/api/clusters"\n    );\n\n    if (!response.ok) {\n        return;\n    }\n\n    const clusters = await response.json();\n\n    const tbody = document.getElementById(\n        "clustersTable"\n    );\n\n    tbody.replaceChildren();\n\n    clusters.forEach(c => {\n\n        const row = document.createElement("tr");\n\n        textCell(\n            row,\n            c.cluster_name\n        );\n\n        textCell(\n            row,\n            c.certificate_type\n        );\n\n        textCell(\n            row,\n            c.endpoint_url\n        );\n\n        const actionCell = document.createElement(\n            "td"\n        );\n\n        const button = document.createElement(\n            "button"\n        );\n\n        button.className = "danger";\n\n        button.textContent = "Delete";\n\n        button.addEventListener(\n            "click",\n            () => deleteCluster(c.id)\n        );\n\n        actionCell.appendChild(button);\n\n        row.appendChild(actionCell);\n\n        tbody.appendChild(row);\n\n    });\n\n}\n\n\n/* ========================================================\n   DELETE CLUSTER\n   ======================================================== */\n\n\nasync function deleteCluster(id) {\n\n    if (!confirm(\n        "Are you sure you want to delete this endpoint?"\n    )) {\n        return;\n    }\n\n    const response = await fetch(\n        "/api/clusters/" + id,\n        {\n            method: "DELETE"\n        }\n    );\n\n    if (response.ok) {\n\n        await loadClusters();\n\n        await loadCertificates();\n\n    } else {\n\n        alert(\n            "Unable to delete endpoint"\n        );\n\n    }\n\n}\n\n\n/* ========================================================\n   EXCEL UPLOAD\n   ======================================================== */\n\n\nasync function uploadExcel() {\n\n    const input = document.getElementById(\n        "excelFile"\n    );\n\n    if (!input.files.length) {\n\n        alert(\n            "Select an Excel file first"\n        );\n\n        return;\n\n    }\n\n    const form = new FormData();\n\n    form.append(\n        "file",\n        input.files[0]\n    );\n\n    try {\n\n        const response = await fetch(\n            "/api/clusters/import",\n            {\n                method: "POST",\n                body: form\n            }\n        );\n\n        const result = await response.json();\n\n        const message = document.getElementById(\n            "uploadMessage"\n        );\n\n        if (!response.ok) {\n\n            message.textContent =\n                result.error;\n\n            return;\n\n        }\n\n        message.textContent =\n            "Saved " +\n            result.saved +\n            " endpoints." +\n            (\n                result.errors.length\n                    ? "\\\\nErrors:\\\\n" +\n                      result.errors.join("\\\\n")\n                    : ""\n            );\n\n        await loadClusters();\n\n        await loadCertificates();\n\n    } catch (error) {\n\n        document.getElementById("uploadMessage")\n            .textContent = error.message;\n\n    }\n\n}\n\n\n/* ========================================================\n   INITIAL LOAD\n   ======================================================== */\n\n\nloadCertificates();\n\n\n</script>\n\n</body>\n</html>'
+    if isinstance(value, (int, float)):
+        return value
 
+    return str(value).strip()
+
+
+# =========================================================
+# CONVERT EXCEL TO JSON
+# =========================================================
+
+def get_certificates():
+
+    df = read_excel_from_github()
+
+    results = []
+
+    for index, row in df.iterrows():
+
+        # If the Excel file has a Certificate Type column,
+        # use it. Otherwise, default to Console.
+        certificate_type = "Console"
+
+        if "Certificate Type" in df.columns:
+            value = clean(row["Certificate Type"])
+
+            if value:
+                certificate_type = str(value).strip()
+
+        days_left = clean(row["Days Left"])
+
+        if days_left is not None:
+            try:
+                days_left = int(float(days_left))
+            except (ValueError, TypeError):
+                days_left = None
+
+        results.append({
+
+            "id": int(index) + 1,
+
+            "cluster_name": clean(row["Cluster Name"]),
+
+            "certificate_type": certificate_type,
+
+            "url": clean(row["URL"]),
+
+            "expire_year": clean(row["Expire Year"]),
+
+            "expire_month": clean(row["Expire Month"]),
+
+            "expire_date": clean(row["Expire Date"]),
+
+            "days_left": days_left,
+
+            "status": clean(row["Status"]) or "Unknown",
+
+            "last_checked": clean(row["Last Checked UTC"]),
+
+            "error": None
+
+        })
+
+    return results
+
+
+# =========================================================
+# DASHBOARD HTML
+# =========================================================
+
+HTML = r"""
+<!DOCTYPE html>
+<html lang="en">
+
+<head>
+
+<meta charset="UTF-8">
+
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+
+<title>VCC Certificate Monitoring</title>
+
+<style>
+
+* {
+    box-sizing: border-box;
+}
+
+body {
+    margin: 0;
+    background: #080f1d;
+    color: #e5edf8;
+    font-family: Arial, Helvetica, sans-serif;
+}
+
+.main {
+    padding: 25px 30px;
+}
+
+h1 {
+    font-size: 36px;
+    margin: 0 0 7px;
+}
+
+.description {
+    color: #aab9cc;
+    font-size: 18px;
+}
+
+.header {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 20px;
+}
+
+button {
+    cursor: pointer;
+}
+
+button:focus-visible,
+input:focus,
+select:focus {
+    outline: 2px solid #3287ff;
+    outline-offset: 2px;
+}
+
+.cards {
+    display: grid;
+    grid-template-columns: repeat(6, minmax(0, 1fr));
+    gap: 14px;
+    margin-top: 35px;
+}
+
+.card {
+    background: #101e31;
+    border: 1px solid #304963;
+    border-radius: 11px;
+    padding: 20px;
+    color: inherit;
+    text-align: left;
+    width: 100%;
+}
+
+.card:hover {
+    border-color: #3287ff;
+}
+
+.card.selected {
+    border: 2px solid #3287ff;
+    background: #152b48;
+}
+
+.card-label {
+    color: #b8c8d9;
+    font-size: 14px;
+    margin-bottom: 14px;
+}
+
+.card-value {
+    font-size: 34px;
+    font-weight: bold;
+}
+
+.panel {
+    background: #101e31;
+    border: 1px solid #304963;
+    border-radius: 12px;
+    padding: 22px;
+    margin-top: 30px;
+}
+
+.panel h2 {
+    margin-top: 0;
+    font-size: 26px;
+}
+
+.tabs {
+    display: flex;
+    gap: 30px;
+    border-bottom: 1px solid #304963;
+    margin-bottom: 22px;
+}
+
+.tab {
+    background: none;
+    border: none;
+    color: #b8c8d9;
+    padding: 14px 5px;
+    font-size: 17px;
+}
+
+.tab.active {
+    color: #59a3ff;
+    border-bottom: 4px solid #3287ff;
+    font-weight: bold;
+}
+
+.toolbar {
+    display: flex;
+    gap: 12px;
+    margin-bottom: 20px;
+    flex-wrap: wrap;
+    align-items: center;
+}
+
+input, select {
+    background: #0b1829;
+    border: 1px solid #38516d;
+    color: #e5edf8;
+    padding: 13px;
+    border-radius: 8px;
+    font-size: 14px;
+}
+
+.search {
+    width: 350px;
+    max-width: 100%;
+}
+
+.primary {
+    background: #0759db;
+    border: none;
+    color: white;
+    padding: 13px 20px;
+    border-radius: 8px;
+    font-weight: bold;
+}
+
+.secondary {
+    background: #223b56;
+    color: white;
+    border: 1px solid #45617d;
+    padding: 11px 15px;
+    border-radius: 7px;
+}
+
+.table-wrap {
+    overflow-x: auto;
+}
+
+table {
+    width: 100%;
+    border-collapse: collapse;
+    min-width: 1050px;
+}
+
+th {
+    background: #192c43;
+    text-align: left;
+    padding: 15px 12px;
+    white-space: nowrap;
+    font-size: 13px;
+}
+
+td {
+    padding: 15px 12px;
+    border-bottom: 1px solid #2b4058;
+    font-size: 13px;
+}
+
+tr:hover td {
+    background: #15283e;
+}
+
+.url {
+    color: #62adff;
+    overflow-wrap: anywhere;
+}
+
+.badge {
+    display: inline-block;
+    padding: 7px 12px;
+    border-radius: 8px;
+    font-weight: bold;
+    white-space: nowrap;
+}
+
+.Healthy {
+    background: #104e2b;
+    color: #85f3a8;
+}
+
+.Attention {
+    background: #163e66;
+    color: #8fc9ff;
+}
+
+.Warning {
+    background: #645115;
+    color: #ffe082;
+}
+
+.Critical {
+    background: #663c0b;
+    color: #ffbb65;
+}
+
+.Urgent,
+.Expired,
+.ExpiresToday {
+    background: #672027;
+    color: #ff9999;
+}
+
+.Unknown {
+    background: #374151;
+    color: #d1d5db;
+}
+
+.sortable {
+    cursor: pointer;
+    user-select: none;
+}
+
+.sort-indicator {
+    color: #59a3ff;
+    margin-left: 5px;
+}
+
+.filter-info {
+    color: #8fc9ff;
+    margin-bottom: 14px;
+    font-size: 13px;
+}
+
+.clear-filter {
+    background: transparent;
+    border: 1px solid #45617d;
+    color: #8fc9ff;
+    padding: 6px 10px;
+    border-radius: 6px;
+    margin-left: 10px;
+}
+
+.hidden {
+    display: none !important;
+}
+
+.muted {
+    color: #aab9cc;
+    margin-top: 18px;
+    font-size: 13px;
+}
+
+@media (max-width: 1100px) {
+
+    .cards {
+        grid-template-columns: repeat(3, 1fr);
+    }
+
+}
+
+@media (max-width: 700px) {
+
+    .main {
+        padding: 20px 15px;
+    }
+
+    .cards {
+        grid-template-columns: repeat(2, 1fr);
+    }
+
+    h1 {
+        font-size: 27px;
+    }
+
+}
+
+</style>
+
+</head>
+
+<body>
+
+<main class="main">
+
+    <section>
+
+        <div class="header">
+
+            <div>
+
+                <h1>VCC Certificate Expire</h1>
+
+                <div class="description">
+                    Volvo Cars | OpenShift Certificate Monitoring
+                </div>
+
+            </div>
+
+            <button class="primary" onclick="loadCertificates()">
+                Refresh Data
+            </button>
+
+        </div>
+
+
+        <!-- SUMMARY CARDS -->
+
+        <div class="cards">
+
+            <button class="card" onclick="selectCard('all', this)">
+
+                <div class="card-label">Total Clusters</div>
+
+                <div class="card-value" id="totalClusters">0</div>
+
+            </button>
+
+            <button class="card" onclick="selectCard('all', this)">
+
+                <div class="card-label">Total Endpoints</div>
+
+                <div class="card-value" id="totalEndpoints">0</div>
+
+            </button>
+
+            <button class="card" onclick="selectCard('Healthy', this)">
+
+                <div class="card-label">Healthy</div>
+
+                <div class="card-value" id="healthy">0</div>
+
+            </button>
+
+            <button class="card" onclick="selectCard('expiring30', this)">
+
+                <div class="card-label">Expiring ≤30 Days</div>
+
+                <div class="card-value" id="expiring30">0</div>
+
+            </button>
+
+            <button class="card" onclick="selectCard('expiring15', this)">
+
+                <div class="card-label">Expiring ≤15 Days</div>
+
+                <div class="card-value" id="expiring15">0</div>
+
+            </button>
+
+            <button class="card" onclick="selectCard('Expired', this)">
+
+                <div class="card-label">Expired</div>
+
+                <div class="card-value" id="expired">0</div>
+
+            </button>
+
+        </div>
+
+
+        <!-- CERTIFICATE TABLE -->
+
+        <div class="panel">
+
+            <h2>Certificate Monitoring</h2>
+
+            <div class="tabs">
+
+                <button class="tab active" id="apiTab"
+                    onclick="changeTab('API')">
+                    API Certificates
+                </button>
+
+                <button class="tab" id="consoleTab"
+                    onclick="changeTab('Console')">
+                    Console Certificates
+                </button>
+
+            </div>
+
+
+            <div class="toolbar">
+
+                <input
+                    class="search"
+                    id="search"
+                    placeholder="Search clusters"
+                    oninput="renderTable()"
+                >
+
+                <select id="statusFilter" onchange="renderTable()">
+
+                    <option value="">All Statuses</option>
+                    <option>Healthy</option>
+                    <option>Attention</option>
+                    <option>Warning</option>
+                    <option>Critical</option>
+                    <option>Urgent</option>
+                    <option>Expires Today</option>
+                    <option>Expired</option>
+                    <option>Unknown</option>
+
+                </select>
+
+                <button class="secondary"
+                    onclick="window.location.href='/api/certificates/export'">
+                    Download Excel
+                </button>
+
+            </div>
+
+
+            <div id="filterInfo" class="filter-info hidden">
+
+                <span id="filterText"></span>
+
+                <button class="clear-filter"
+                    onclick="clearCardFilter()">
+                    Clear Filter
+                </button>
+
+            </div>
+
+
+            <div class="table-wrap">
+
+                <table>
+
+                    <thead>
+
+                        <tr>
+
+                            <th>Cluster Name</th>
+                            <th>URL</th>
+                            <th>Expire Year</th>
+                            <th>Expire Month</th>
+                            <th>Expire Date</th>
+
+                            <th class="sortable" onclick="toggleDaysSort()">
+                                Days Left
+                                <span class="sort-indicator"
+                                    id="sortIndicator">▲</span>
+                            </th>
+
+                            <th>Status</th>
+                            <th>Last Checked UTC</th>
+
+                        </tr>
+
+                    </thead>
+
+                    <tbody id="certificateTable"></tbody>
+
+                </table>
+
+            </div>
+
+            <div class="muted" id="lastUpdated">
+                Loading certificate data...
+            </div>
+
+        </div>
+
+    </section>
+
+</main>
+
+
+<script>
+
+let certificates = [];
+
+let currentType = "API";
+
+let selectedCardFilter = "all";
+
+let sortAscending = true;
+
+let showingAllTypes = false;
+
+
+// ========================================================
+// TABS
+// ========================================================
+
+function changeTab(type) {
+
+    currentType = type;
+
+    showingAllTypes = false;
+
+    selectedCardFilter = "all";
+
+    document.querySelectorAll(".card").forEach(card => {
+        card.classList.remove("selected");
+    });
+
+    document.getElementById("apiTab")
+        .classList.toggle("active", type === "API");
+
+    document.getElementById("consoleTab")
+        .classList.toggle("active", type === "Console");
+
+    renderTable();
+
+}
+
+
+// ========================================================
+// SUMMARY CARD FILTERS
+// ========================================================
+
+function selectCard(filter, element) {
+
+    selectedCardFilter = filter;
+
+    showingAllTypes = true;
+
+    document.querySelectorAll(".card").forEach(card => {
+        card.classList.remove("selected");
+    });
+
+    element.classList.add("selected");
+
+    document.getElementById("search").value = "";
+
+    document.getElementById("statusFilter").value = "";
+
+    renderTable();
+
+    document.querySelector(".panel").scrollIntoView({
+        behavior: "smooth",
+        block: "start"
+    });
+
+}
+
+
+function clearCardFilter() {
+
+    selectedCardFilter = "all";
+
+    showingAllTypes = false;
+
+    document.querySelectorAll(".card").forEach(card => {
+        card.classList.remove("selected");
+    });
+
+    document.getElementById("search").value = "";
+
+    document.getElementById("statusFilter").value = "";
+
+    renderTable();
+
+}
+
+
+// ========================================================
+// SORT
+// ========================================================
+
+function toggleDaysSort() {
+
+    sortAscending = !sortAscending;
+
+    document.getElementById("sortIndicator").textContent =
+        sortAscending ? "▲" : "▼";
+
+    renderTable();
+
+}
+
+
+// ========================================================
+// SAFE TABLE CELL
+// ========================================================
+
+function textCell(row, value) {
+
+    const cell = document.createElement("td");
+
+    cell.textContent = value ?? "-";
+
+    row.appendChild(cell);
+
+    return cell;
+
+}
+
+
+// ========================================================
+// LOAD CERTIFICATES
+// ========================================================
+
+async function loadCertificates() {
+
+    const lastUpdated = document.getElementById("lastUpdated");
+
+    lastUpdated.textContent = "Loading certificate data...";
+
+    try {
+
+        const response = await fetch("/api/certificates");
+
+        if (!response.ok) {
+
+            const error = await response.json().catch(() => ({}));
+
+            throw new Error(
+                error.error || "Unable to load certificates"
+            );
+
+        }
+
+        certificates = await response.json();
+
+        updateCards();
+
+        renderTable();
+
+        lastUpdated.textContent =
+            "Data loaded: " + new Date().toLocaleString();
+
+    } catch (error) {
+
+        lastUpdated.textContent = "Error: " + error.message;
+
+        console.error(error);
+
+    }
+
+}
+
+
+// ========================================================
+// UPDATE SUMMARY CARDS
+// ========================================================
+
+function updateCards() {
+
+    const clusters = new Set(
+        certificates.map(c => c.cluster_name).filter(Boolean)
+    );
+
+    document.getElementById("totalClusters").textContent =
+        clusters.size;
+
+    document.getElementById("totalEndpoints").textContent =
+        certificates.length;
+
+    document.getElementById("healthy").textContent =
+        certificates.filter(c => c.status === "Healthy").length;
+
+    document.getElementById("expiring30").textContent =
+        certificates.filter(c =>
+            c.days_left !== null &&
+            c.days_left >= 0 &&
+            c.days_left <= 30
+        ).length;
+
+    document.getElementById("expiring15").textContent =
+        certificates.filter(c =>
+            c.days_left !== null &&
+            c.days_left >= 0 &&
+            c.days_left <= 15
+        ).length;
+
+    document.getElementById("expired").textContent =
+        certificates.filter(c => c.status === "Expired").length;
+
+}
+
+
+// ========================================================
+// RENDER TABLE
+// ========================================================
+
+function renderTable() {
+
+    const tbody = document.getElementById("certificateTable");
+
+    tbody.replaceChildren();
+
+    const search = document.getElementById("search")
+        .value.toLowerCase();
+
+    const status = document.getElementById("statusFilter").value;
+
+    let filtered = certificates.filter(c => {
+
+        const matchesType =
+            showingAllTypes ||
+            c.certificate_type === currentType;
+
+        const matchesSearch =
+            String(c.cluster_name || "")
+                .toLowerCase()
+                .includes(search);
+
+        const matchesStatus =
+            !status || c.status === status;
+
+        let matchesCard = true;
+
+        if (selectedCardFilter === "Healthy") {
+            matchesCard = c.status === "Healthy";
+        }
+
+        if (selectedCardFilter === "Expired") {
+            matchesCard = c.status === "Expired";
+        }
+
+        if (selectedCardFilter === "expiring30") {
+            matchesCard =
+                c.days_left !== null &&
+                c.days_left >= 0 &&
+                c.days_left <= 30;
+        }
+
+        if (selectedCardFilter === "expiring15") {
+            matchesCard =
+                c.days_left !== null &&
+                c.days_left >= 0 &&
+                c.days_left <= 15;
+        }
+
+        return (
+            matchesType &&
+            matchesSearch &&
+            matchesStatus &&
+            matchesCard
+        );
+
+    });
+
+
+    // Sort by Days Left
+
+    filtered.sort((a, b) => {
+
+        const aUnknown = a.days_left === null;
+        const bUnknown = b.days_left === null;
+
+        if (aUnknown && bUnknown) return 0;
+
+        if (aUnknown) return 1;
+
+        if (bUnknown) return -1;
+
+        return sortAscending
+            ? a.days_left - b.days_left
+            : b.days_left - a.days_left;
+
+    });
+
+
+    // Filter information
+
+    const filterInfo = document.getElementById("filterInfo");
+
+    if (showingAllTypes) {
+
+        filterInfo.classList.remove("hidden");
+
+        let label = "All Endpoints";
+
+        if (selectedCardFilter === "Healthy") {
+            label = "Healthy Certificates";
+        }
+
+        if (selectedCardFilter === "Expired") {
+            label = "Expired Certificates";
+        }
+
+        if (selectedCardFilter === "expiring30") {
+            label = "Certificates Expiring Within 30 Days";
+        }
+
+        if (selectedCardFilter === "expiring15") {
+            label = "Certificates Expiring Within 15 Days";
+        }
+
+        document.getElementById("filterText").textContent =
+            label + " | API + Console | " +
+            filtered.length + " matching endpoints";
+
+    } else {
+
+        filterInfo.classList.add("hidden");
+
+    }
+
+
+    // Display rows
+
+    filtered.forEach(c => {
+
+        const row = document.createElement("tr");
+
+        textCell(row, c.cluster_name);
+
+        const urlCell = textCell(row, c.url);
+
+        urlCell.className = "url";
+
+        textCell(row, c.expire_year);
+
+        textCell(row, c.expire_month);
+
+        textCell(row, c.expire_date);
+
+        textCell(row, c.days_left);
+
+        const statusCell = document.createElement("td");
+
+        const badge = document.createElement("span");
+
+        const statusClass = String(c.status || "Unknown")
+            .replace(/[^a-zA-Z]/g, "");
+
+        badge.className = "badge " + statusClass;
+
+        badge.textContent = c.status || "Unknown";
+
+        statusCell.appendChild(badge);
+
+        row.appendChild(statusCell);
+
+        textCell(row, c.last_checked);
+
+        if (c.error) {
+            row.title = c.error;
+        }
+
+        tbody.appendChild(row);
+
+    });
+
+
+    // Empty result
+
+    if (filtered.length === 0) {
+
+        const row = document.createElement("tr");
+
+        const cell = document.createElement("td");
+
+        cell.colSpan = 8;
+
+        cell.textContent = "No matching certificates found.";
+
+        row.appendChild(cell);
+
+        tbody.appendChild(row);
+
+    }
+
+}
+
+
+// ========================================================
+// INITIAL LOAD
+// ========================================================
+
+loadCertificates();
+
+</script>
+
+</body>
+</html>
+"""
+
+
+# =========================================================
+# HOME PAGE
+# =========================================================
 
 @app.route("/")
 @require_auth
 def home():
+
     return render_template_string(HTML)
 
+
+# =========================================================
+# CERTIFICATE API
+# =========================================================
 
 @app.route("/api/certificates")
 @require_auth
 def api_certificates():
-    try:
-        df = read_excel_from_github()
-        results = []
-        for index, row in df.iterrows():
-            results.append({
-                "id": int(index) + 1,
-                "cluster_name": clean(row["Cluster Name"]),
-                "certificate_type": "Console",
-                "url": clean(row["URL"]),
-                "expire_year": clean(row["Expire Year"]),
-                "expire_month": clean(row["Expire Month"]),
-                "expire_date": clean(row["Expire Date"]),
-                "days_left": clean(row["Days Left"]),
-                "status": clean(row["Status"]),
-                "last_checked": clean(row["Last Checked UTC"]),
-                "error": None
-            })
-        return jsonify(results)
-    except Exception as exc:
-        app.logger.exception("Unable to load Excel from GitHub")
-        return jsonify({"error": str(exc)}), 502
 
+    try:
+
+        results = get_certificates()
+
+        return jsonify(results)
+
+    except Exception as exc:
+
+        app.logger.exception("Unable to load local Excel file")
+
+        return jsonify({
+            "error": str(exc)
+        }), 502
+
+
+# =========================================================
+# DOWNLOAD EXCEL
+# =========================================================
+
+@app.route("/api/certificates/export")
+@require_auth
+def export_certificates():
+
+    try:
+
+        if not os.path.isfile(EXCEL_FILE):
+            raise FileNotFoundError(
+                f"Excel file not found: {EXCEL_FILE}"
+            )
+
+        output = BytesIO()
+
+        df = pd.read_excel(
+            EXCEL_FILE,
+            engine="openpyxl"
+        )
+
+        with pd.ExcelWriter(
+            output,
+            engine="openpyxl"
+        ) as writer:
+
+            df.to_excel(
+                writer,
+                index=False,
+                sheet_name="Certificates"
+            )
+
+        output.seek(0)
+
+        return send_file(
+            output,
+            as_attachment=True,
+            download_name="VCC_Certificate_Report.xlsx",
+            mimetype=(
+                "application/vnd.openxmlformats-officedocument."
+                "spreadsheetml.sheet"
+            )
+        )
+
+    except Exception as exc:
+
+        app.logger.exception("Unable to export Excel")
+
+        return jsonify({
+            "error": str(exc)
+        }), 500
+
+
+# =========================================================
+# HEALTH CHECK
+# =========================================================
 
 @app.route("/api/health")
 def health():
-    return jsonify({"status": "running", "source": "GitHub Excel", "database": False})
 
+    return jsonify({
+        "status": "running",
+        "source": "Local Excel",
+        "excel_file": os.path.basename(EXCEL_FILE),
+        "excel_exists": os.path.isfile(EXCEL_FILE),
+        "database": False
+    })
+
+
+# =========================================================
+# START APPLICATION
+# =========================================================
 
 if __name__ == "__main__":
-    app.run(host="0.0.0.0", port=int(os.environ.get("PORT", "8080")), debug=False)
+
+    port = int(os.environ.get("PORT", "8080"))
+
+    app.run(
+        host="0.0.0.0",
+        port=port,
+        debug=False
+    )
