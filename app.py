@@ -1,6 +1,8 @@
 
 import os
 import hmac
+import json
+import urllib.request
 from functools import wraps
 from io import BytesIO
 
@@ -18,6 +20,11 @@ app = Flask(__name__)
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 EXCEL_FILE = os.path.join(BASE_DIR, "clusters.xlsx")
+
+# Set this to the GitHub RAW URL of the API certificate file.
+# Supported formats: .xlsx, .xls, .csv, .json
+GITHUB_API_FILE_URL = os.environ.get("GITHUB_API_FILE_URL", "").strip()
+GITHUB_TOKEN = os.environ.get("GITHUB_TOKEN", "").strip()
 
 APP_USER = os.environ.get("VCC_USER", "").strip()
 APP_PASSWORD = os.environ.get("VCC_PASSWORD", "").strip()
@@ -71,39 +78,67 @@ def require_auth(function):
 
 
 # =========================================================
-# READ EXCEL FROM LOCAL FILE
+# DATA SOURCE VALIDATION AND LOADING
 # =========================================================
 
-def read_excel_from_github():
+def validate_dataframe(df, source_name):
 
-    if not os.path.isfile(EXCEL_FILE):
-        raise FileNotFoundError(
-            f"Excel file not found: {EXCEL_FILE}"
-        )
+    df.columns = [str(column).strip() for column in df.columns]
 
-    df = pd.read_excel(
-        EXCEL_FILE,
-        engine="openpyxl"
-    )
-
-    df.columns = [
-        str(column).strip()
-        for column in df.columns
-    ]
-
-    missing = [
-        column
-        for column in REQUIRED_COLUMNS
-        if column not in df.columns
-    ]
+    missing = [column for column in REQUIRED_COLUMNS if column not in df.columns]
 
     if missing:
         raise ValueError(
-            "Excel is missing columns: "
-            + ", ".join(missing)
+            f"{source_name} file is missing columns: " + ", ".join(missing)
         )
 
     return df
+
+
+def read_console_certificates():
+
+    if not os.path.isfile(EXCEL_FILE):
+        raise FileNotFoundError(f"Console Excel file not found: {EXCEL_FILE}")
+
+    df = pd.read_excel(EXCEL_FILE, engine="openpyxl")
+    return validate_dataframe(df, "Console")
+
+
+def read_api_certificates():
+
+    if not GITHUB_API_FILE_URL:
+        raise ValueError("GITHUB_API_FILE_URL environment variable is not configured")
+
+    headers = {"User-Agent": "VCC-Certificate-Monitor"}
+    if GITHUB_TOKEN:
+        headers["Authorization"] = f"Bearer {GITHUB_TOKEN}"
+
+    req = urllib.request.Request(GITHUB_API_FILE_URL, headers=headers)
+
+    with urllib.request.urlopen(req, timeout=30) as response:
+        file_data = response.read()
+
+    file_path = GITHUB_API_FILE_URL.split("?", 1)[0].lower()
+
+    if file_path.endswith((".xlsx", ".xls")):
+        df = pd.read_excel(BytesIO(file_data), engine="openpyxl")
+    elif file_path.endswith(".csv"):
+        df = pd.read_csv(BytesIO(file_data))
+    elif file_path.endswith(".json"):
+        payload = json.loads(file_data.decode("utf-8-sig"))
+        if isinstance(payload, list):
+            records = payload
+        elif isinstance(payload, dict):
+            records = payload.get("certificates", payload.get("data", []))
+        else:
+            raise ValueError("JSON must contain a list or a 'certificates'/'data' list")
+        if not isinstance(records, list):
+            raise ValueError("JSON 'certificates'/'data' value must be a list")
+        df = pd.DataFrame(records)
+    else:
+        raise ValueError("Unsupported GitHub file type; use .xlsx, .xls, .csv or .json")
+
+    return validate_dataframe(df, "API")
 
 
 # =========================================================
@@ -131,29 +166,15 @@ def clean(value):
 
 
 # =========================================================
-# CONVERT EXCEL TO JSON
+# CONVERT BOTH SOURCES TO DASHBOARD JSON
 # =========================================================
 
-def get_certificates():
-
-    df = read_excel_from_github()
+def convert_dataframe_to_certificates(df, certificate_type):
 
     results = []
 
     for index, row in df.iterrows():
-
-        # If the Excel file has a Certificate Type column,
-        # use it. Otherwise, default to Console.
-        certificate_type = "Console"
-
-        if "Certificate Type" in df.columns:
-            value = clean(row["Certificate Type"])
-
-            if value:
-                certificate_type = str(value).strip()
-
         days_left = clean(row["Days Left"])
-
         if days_left is not None:
             try:
                 days_left = int(float(days_left))
@@ -161,32 +182,44 @@ def get_certificates():
                 days_left = None
 
         results.append({
-
-            "id": int(index) + 1,
-
+            "id": f"{certificate_type}-{index + 1}",
             "cluster_name": clean(row["Cluster Name"]),
-
             "certificate_type": certificate_type,
-
             "url": clean(row["URL"]),
-
             "expire_year": clean(row["Expire Year"]),
-
             "expire_month": clean(row["Expire Month"]),
-
             "expire_date": clean(row["Expire Date"]),
-
             "days_left": days_left,
-
             "status": clean(row["Status"]) or "Unknown",
-
             "last_checked": clean(row["Last Checked UTC"]),
-
             "error": None
-
         })
 
     return results
+
+
+def get_certificates():
+
+    results = []
+    errors = []
+
+    # Console certificates come from the local clusters.xlsx file.
+    try:
+        console_df = read_console_certificates()
+        results.extend(convert_dataframe_to_certificates(console_df, "Console"))
+    except Exception as exc:
+        app.logger.exception("Console certificate loading failed")
+        errors.append("Console: " + str(exc))
+
+    # API certificates come from the configured GitHub raw file URL.
+    try:
+        api_df = read_api_certificates()
+        results.extend(convert_dataframe_to_certificates(api_df, "API"))
+    except Exception as exc:
+        app.logger.exception("GitHub API certificate loading failed")
+        errors.append("API: " + str(exc))
+
+    return results, errors
 
 
 # =========================================================
@@ -831,14 +864,22 @@ async function loadCertificates() {
 
         }
 
-        certificates = await response.json();
+        const result = await response.json();
+
+        certificates = Array.isArray(result) ? result : (result.certificates || []);
 
         updateCards();
 
         renderTable();
 
-        lastUpdated.textContent =
-            "Data loaded: " + new Date().toLocaleString();
+        if (result.errors && result.errors.length > 0) {
+            lastUpdated.textContent =
+                "Data loaded with source errors: " + result.errors.join(" | ");
+            console.error("Certificate source errors:", result.errors);
+        } else {
+            lastUpdated.textContent =
+                "Data loaded: " + new Date().toLocaleString();
+        }
 
     } catch (error) {
 
@@ -1109,23 +1150,16 @@ def home():
 @require_auth
 def api_certificates():
 
-    try:
+    results, errors = get_certificates()
 
-        results = get_certificates()
+    if not results and errors:
+        return jsonify({"error": "Unable to load certificate data", "details": errors}), 502
 
-        return jsonify(results)
-
-    except Exception as exc:
-
-        app.logger.exception("Unable to load local Excel file")
-
-        return jsonify({
-            "error": str(exc)
-        }), 502
+    return jsonify({"certificates": results, "errors": errors})
 
 
 # =========================================================
-# DOWNLOAD EXCEL
+# DOWNLOAD COMBINED EXCEL
 # =========================================================
 
 @app.route("/api/certificates/export")
@@ -1133,32 +1167,32 @@ def api_certificates():
 def export_certificates():
 
     try:
+        certificates, errors = get_certificates()
 
-        if not os.path.isfile(EXCEL_FILE):
-            raise FileNotFoundError(
-                f"Excel file not found: {EXCEL_FILE}"
-            )
+        if not certificates:
+            return jsonify({"error": "No certificate data available", "details": errors}), 500
+
+        export_rows = []
+        for cert in certificates:
+            export_rows.append({
+                "Certificate Type": cert["certificate_type"],
+                "Cluster Name": cert["cluster_name"],
+                "URL": cert["url"],
+                "Expire Year": cert["expire_year"],
+                "Expire Month": cert["expire_month"],
+                "Expire Date": cert["expire_date"],
+                "Days Left": cert["days_left"],
+                "Status": cert["status"],
+                "Last Checked UTC": cert["last_checked"]
+            })
 
         output = BytesIO()
+        df = pd.DataFrame(export_rows)
 
-        df = pd.read_excel(
-            EXCEL_FILE,
-            engine="openpyxl"
-        )
-
-        with pd.ExcelWriter(
-            output,
-            engine="openpyxl"
-        ) as writer:
-
-            df.to_excel(
-                writer,
-                index=False,
-                sheet_name="Certificates"
-            )
+        with pd.ExcelWriter(output, engine="openpyxl") as writer:
+            df.to_excel(writer, index=False, sheet_name="Certificates")
 
         output.seek(0)
-
         return send_file(
             output,
             as_attachment=True,
@@ -1170,12 +1204,8 @@ def export_certificates():
         )
 
     except Exception as exc:
-
-        app.logger.exception("Unable to export Excel")
-
-        return jsonify({
-            "error": str(exc)
-        }), 500
+        app.logger.exception("Unable to export certificates")
+        return jsonify({"error": str(exc)}), 500
 
 
 # =========================================================
@@ -1187,9 +1217,10 @@ def health():
 
     return jsonify({
         "status": "running",
-        "source": "Local Excel",
+        "console_source": "Local Excel",
         "excel_file": os.path.basename(EXCEL_FILE),
         "excel_exists": os.path.isfile(EXCEL_FILE),
+        "api_source_configured": bool(GITHUB_API_FILE_URL),
         "database": False
     })
 
